@@ -2281,12 +2281,124 @@ class BioLinks(models.Model):
     def __str__(self):
         return _("Odkaz užívateľa %(first_name)s %(last_name)s.") % {"first_name": self.user.first_name, "last_name": self.user.last_name}
 
+class ChatRoom(models.Model):
+    is_group = models.BooleanField(
+        verbose_name = _("Is Group"), 
+        help_text = _("Stores the information if the chat is from group of multiple users."), 
+        default = False, 
+        null = False
+    )
+
+    name = models.CharField(
+        verbose_name = _("Name"),
+        help_text = _("Name of the chat room."), 
+        max_length = 100,
+        null = True,
+        blank = True
+    )
+
+    avatar = models.ImageField(
+        upload_to = "chat_avatars/", 
+        verbose_name = _("Avatar"),
+        help_text = _("Group photo."), 
+        null = True, 
+        blank = True,
+    )
+
+    created_by = models.ForeignKey(
+        Users,
+        verbose_name = _("Created By"),
+        help_text = _("Group creator."), 
+        on_delete = models.SET_NULL,
+        related_name = "created_chat_rooms",
+        null = True,
+        blank = True
+    )
+
+    created_at = models.DateTimeField(
+        verbose_name = _("Created At"), 
+        help_text = _("Chat room creation time."), 
+        auto_now_add = True, 
+        null = False
+    )
+
+    updated_at = models.DateTimeField(
+        verbose_name = _("Updated At"), 
+        help_text = _("Time the chat room was updated."), 
+        auto_now = True,
+        null = False
+    )
+
+    class Meta:
+        db_table = "app_chatroom"
+
+
+class ChatRoomMember(models.Model):
+    CHAT_ROLE_CHOICES = [
+        ("admin", "Admin"),
+        ("member", "Member"),
+    ]
+
+    room = models.ForeignKey(
+        ChatRoom,
+        verbose_name = _("Room"),
+        help_text = _("The room to which the member belong."), 
+        on_delete = models.CASCADE,
+        related_name = "members",
+        null = False
+    )
+
+    user = models.ForeignKey(
+        Users,
+        verbose_name = _("User"),
+        help_text = _("Chat room user (member)."), 
+        on_delete = models.CASCADE,
+        related_name = "chat_memberships",
+        null = False
+    )
+
+    role = models.CharField(
+        verbose_name = _("Role"),
+        help_text = _("Role of the user."), 
+        choices = CHAT_ROLE_CHOICES,
+        default = "member",
+        max_length = 20,
+        null = False
+    )
+
+    last_read_at = models.DateTimeField(
+        verbose_name = _("Last Read At"), 
+        help_text = _("Time of the user's last read."), 
+        default = timezone.now,
+        null = False
+    )
+
+    joined_at = models.DateTimeField(
+        verbose_name = _("Joined At"), 
+        help_text = _("Time of user's connection to the group."), 
+        auto_now_add = True
+    )
+
+    class Meta:
+        db_table = "app_chatroommember"
+        unique_together = ("room", "user")
+
 class Chat(models.Model):
+    room = models.ForeignKey(
+        ChatRoom,
+        verbose_name = _("Room"),
+        help_text = _("Chat room to which belongs a message."), 
+        on_delete = models.CASCADE,
+        related_name = "messages",
+        null = True,
+        blank = True
+    )
+
     sender = models.ForeignKey(
         Users,
         verbose_name = _("Sender"),
         help_text = _("Message sender."), 
-        on_delete = models.SET_NULL,
+        on_delete = models.CASCADE,
         related_name = "sent_messages",
         null = True,
         blank = True
@@ -2296,10 +2408,28 @@ class Chat(models.Model):
         Users,
         verbose_name = _("Receiver"),
         help_text = _("Message receiver."), 
-        on_delete = models.SET_NULL, 
+        on_delete = models.CASCADE, 
         related_name = "received_messages",
         null = True,
         blank = True
+    )
+
+    reply_on = models.ForeignKey(
+        "self",
+        verbose_name = _("Reply On"),
+        help_text = _("The message to which the message is replying."),
+        on_delete = models.SET_NULL, # Deleting The Original Keeps The Replies (They Just Lose The Quote)
+        related_name = "replies",
+        null = True,
+        blank = True
+    )
+
+    message_type = models.CharField(
+        verbose_name = _("Message Type"),
+        help_text = _("Type of the message (text, post, voice, article, system)."),
+        default = "text",
+        max_length = 20,
+        null = False
     )
 
     content = models.TextField(

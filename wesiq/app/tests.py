@@ -1,4 +1,5 @@
 from datetime import timedelta
+from pathlib import Path
 
 from django.contrib.auth.hashers import check_password, make_password
 from django.core import mail
@@ -489,3 +490,483 @@ class SocialLoginTests(SecurityTestCase):
         response = self.apple_login(aud = "com.someone.else")
 
         self.assertEqual(response.status_code, 401)
+
+    def test_new_social_user_is_marked_as_app_user_with_language(self):
+        from unittest import mock
+
+        payload = {"sub": "google-sub-1", "email": "social@example.com", "email_verified": True}
+
+        with mock.patch("app.api.views.google_id_token.verify_oauth2_token", return_value = payload):
+            self.api.post(self.GOOGLE_URL, {"id_token": "token", "language": "de"}, format = "json")
+
+        user = Users.objects.get(google_id = "google-sub-1")
+        self.assertTrue(user.is_registered_with_app)
+        self.assertEqual(user.language, "de")
+
+    def test_unsupported_language_falls_back_to_english(self):
+        self.apple_login(data = {"language": "xx-evil"})
+
+        self.assertEqual(Users.objects.get(apple_id = "apple-sub-1").language, "en")
+
+    def test_existing_user_language_is_not_overwritten(self):
+        user = make_user("existing", email_address = "social@example.com", language = "sk")
+
+        self.google_login()
+
+        user.refresh_from_db()
+        self.assertEqual(user.language, "sk")
+
+    def test_moderation_suspended_user_cannot_log_in(self):
+        user = make_user("banned", google_id = "google-sub-1", account_status = "suspended", suspension_time = timezone.now(), last_login = timezone.now() - timedelta(days = 1))
+
+        response, _ = self.google_login()
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(response.data["success"])
+        user.refresh_from_db()
+        self.assertEqual(user.account_status, "suspended")
+
+    def test_deleted_user_cannot_log_in(self):
+        make_user("gone", google_id = "google-sub-1", account_status = "deleted")
+
+        response, _ = self.google_login()
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_self_deletion_is_cancelled_by_social_login(self):
+        # Asked For Deletion (Stamps last_login) After An Old, Lifted Ban
+        user = make_user("leaving", google_id = "google-sub-1", account_status = "suspended", suspension_time = timezone.now() - timedelta(days = 60), last_login = timezone.now() - timedelta(days = 2))
+
+        response, _ = self.google_login()
+
+        self.assertEqual(response.status_code, 200)
+        user.refresh_from_db()
+        self.assertEqual(user.account_status, "OK")
+
+    def test_ban_during_deletion_window_still_holds(self):
+        make_user("both", google_id = "google-sub-1", account_status = "suspended", last_login = timezone.now() - timedelta(days = 2), suspension_time = timezone.now() - timedelta(days = 1))
+
+        response, _ = self.google_login()
+
+        self.assertEqual(response.status_code, 403)
+
+class GoogleAccountSignalTests(SecurityTestCase):
+    def send_signal(self, user, extra_data):
+        from unittest import mock
+        from allauth.socialaccount.signals import social_account_added
+
+        sociallogin = mock.Mock(user = user, account = mock.Mock(provider = "google", extra_data = extra_data))
+        social_account_added.send(sender = None, request = None, sociallogin = sociallogin)
+
+    def test_links_google_to_connected_user_when_email_is_shared(self):
+        # Two Accounts With The Same E-mail Used To Raise MultipleObjectsReturned
+        first = make_user("first", email_address = "shared@example.com")
+        second = make_user("second", email_address = "shared@example.com")
+
+        self.send_signal(second, {"sub": "google-sub-9", "email": "shared@example.com"})
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertIsNone(first.google_id)
+        self.assertEqual(second.google_id, "google-sub-9")
+        self.assertEqual(Users.objects.count(), 2)
+
+    def test_does_not_replace_existing_google_id(self):
+        user = make_user("linked", google_id = "google-sub-OLD")
+
+        self.send_signal(user, {"sub": "google-sub-NEW"})
+
+        user.refresh_from_db()
+        self.assertEqual(user.google_id, "google-sub-OLD")
+
+class ChatRoomApiTests(SecurityTestCase):
+    def setUp(self):
+        super().setUp()
+        self.owner = make_user("owner")
+        self.anna = make_user("anna")
+        self.boris = make_user("boris")
+        self.api.force_authenticate(self.owner)
+
+    def create_group(self, name = "Partia", member_ids = None):
+        return self.api.post("/native-api/create-group-chat/", {"name": name, "member_ids": member_ids if member_ids is not None else [self.anna.id]}, format = "json")
+
+    def test_create_group_makes_creator_admin_and_adds_system_message(self):
+        from app.models import ChatRoom, ChatRoomMember, Chat
+
+        response = self.create_group(member_ids = [self.anna.id, self.boris.id, self.anna.id])
+
+        self.assertEqual(response.status_code, 200, response.data)
+        room = ChatRoom.objects.get(id = response.data["room"]["id"])
+        self.assertTrue(room.is_group)
+        self.assertEqual(room.name, "Partia")
+        self.assertEqual(ChatRoomMember.objects.get(room = room, user = self.owner).role, "admin")
+        self.assertEqual(ChatRoomMember.objects.filter(room = room).count(), 3)
+        self.assertEqual(Chat.objects.get(room = room).message_type, "system")
+        self.assertEqual(response.data["system_message"]["message_type"], "system")
+
+    def test_create_group_validates_input(self):
+        self.assertEqual(self.create_group(name = "   ").status_code, 400)
+        self.assertEqual(self.create_group(name = "x" * 101).status_code, 400)
+        self.assertEqual(self.create_group(member_ids = []).status_code, 400)
+        self.assertEqual(self.create_group(member_ids = [self.owner.id]).status_code, 400)
+        self.assertEqual(self.create_group(member_ids = "nope").status_code, 400)
+
+    def test_private_account_needs_a_follow(self):
+        from app.models import FollowRelation
+
+        private = make_user("private", private_account = True)
+        self.assertEqual(self.create_group(member_ids = [private.id]).status_code, 400)
+
+        FollowRelation.objects.create(from_user = self.owner, to_user = private, status = "accepted")
+        self.assertEqual(self.create_group(member_ids = [private.id]).status_code, 200)
+
+    def test_add_members_by_member_with_system_message(self):
+        from app.models import ChatRoomMember, Chat
+
+        room_id = self.create_group().data["room"]["id"]
+        self.api.force_authenticate(self.anna) # A Regular Member Can Add People
+
+        response = self.api.post("/native-api/add-chat-room-members/", {"room_id": room_id, "user_ids": [self.boris.id]}, format = "json")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["added_user_ids"], [self.boris.id])
+        self.assertEqual(response.data["room"]["members_count"], 3)
+        self.assertTrue(ChatRoomMember.objects.filter(room_id = room_id, user = self.boris, role = "member").exists())
+        self.assertEqual(Chat.objects.filter(room_id = room_id, message_type = "system").latest("id").content, "@anna pridal používateľa @boris")
+
+    def test_add_members_rejects_outsiders_existing_members_and_dms(self):
+        from app.chat_rooms import get_or_create_dm_room
+
+        room_id = self.create_group().data["room"]["id"]
+
+        self.api.force_authenticate(self.boris) # Not A Member
+        self.assertEqual(self.api.post("/native-api/add-chat-room-members/", {"room_id": room_id, "user_ids": [self.boris.id]}, format = "json").status_code, 404)
+
+        self.api.force_authenticate(self.owner)
+        self.assertEqual(self.api.post("/native-api/add-chat-room-members/", {"room_id": room_id, "user_ids": [self.anna.id]}, format = "json").status_code, 400)
+
+        dm_room = get_or_create_dm_room(self.owner, self.anna)
+        self.assertEqual(self.api.post("/native-api/add-chat-room-members/", {"room_id": dm_room.id, "user_ids": [self.boris.id]}, format = "json").status_code, 400)
+
+    def test_chat_room_history_is_members_only_and_has_sender_usernames(self):
+        from app.models import Chat
+
+        room_id = self.create_group().data["room"]["id"]
+        Chat.objects.create(room_id = room_id, sender = self.anna, content = "Ahojte!")
+
+        response = self.api.get(f"/native-api/get-chat-room/{room_id}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["room"]["members_count"], 2)
+        self.assertEqual(response.data["chats"][0]["sender"]["username"], "anna")
+        self.assertEqual(response.data["chats"][1]["message_type"], "system")
+
+        self.api.force_authenticate(self.boris)
+        self.assertEqual(self.api.get(f"/native-api/get-chat-room/{room_id}/").status_code, 404)
+
+    def test_chats_list_has_dms_and_groups_with_unread_counts(self):
+        from app.models import Chat, ChatRoomMember
+        from app.chat_rooms import get_or_create_dm_room
+
+        room_id = self.create_group().data["room"]["id"]
+        ChatRoomMember.objects.filter(room_id = room_id, user = self.owner).update(last_read_at = timezone.now() - timedelta(minutes = 5))
+        Chat.objects.create(room_id = room_id, sender = self.anna, content = "Ahojte!")
+
+        dm_room = get_or_create_dm_room(self.owner, self.boris)
+        dm_message = Chat.objects.create(room = dm_room, sender = self.boris, receiver = self.owner, content = "Čau")
+        Chat.objects.filter(id = dm_message.id).update(created_at = timezone.now() - timedelta(hours = 1)) # created_at Is auto_now_add
+        get_or_create_dm_room(self.owner, self.anna) # Empty DM, Stays Hidden
+
+        rooms = self.api.get("/native-api/get-chats/").data["rooms"]
+
+        self.assertEqual([room["room_id"] for room in rooms], [room_id, dm_room.id]) # Newest Activity First
+        self.assertEqual(rooms[0]["unread_count"], 1)
+        self.assertEqual(rooms[0]["last_message"]["sender"]["username"], "anna")
+        self.assertEqual(rooms[1]["user"]["username"], "boris")
+        self.assertEqual(rooms[1]["unread_count"], 1)
+
+    def test_get_chat_by_username_moves_old_messages_into_the_room(self):
+        from app.models import Chat
+
+        old = Chat.objects.create(sender = self.anna, receiver = self.owner, content = "Staré")
+        other = Chat.objects.create(sender = self.anna, receiver = self.boris, content = "Iná konverzácia")
+
+        response = self.api.get("/native-api/get-chat/anna/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data["is_group"])
+        self.assertEqual([chat["id"] for chat in response.data["chats"]], [old.id])
+        old.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual(old.room_id, response.data["room_id"])
+        self.assertIsNone(other.room_id)
+
+    def test_migration_moves_direct_messages_into_rooms(self):
+        import importlib
+        from django.apps import apps
+        from app.models import Chat, ChatRoom
+
+        migration = importlib.import_module("app.migrations.0087_move_direct_messages_into_rooms")
+
+        first = Chat.objects.create(sender = self.owner, receiver = self.anna, content = "1")
+        reply = Chat.objects.create(sender = self.anna, receiver = self.owner, content = "2")
+        other = Chat.objects.create(sender = self.boris, receiver = self.anna, content = "3")
+
+        migration.move_direct_messages_into_rooms(apps, None)
+
+        for message in (first, reply, other):
+            message.refresh_from_db()
+
+        self.assertIsNotNone(first.room_id)
+        self.assertEqual(first.room_id, reply.room_id)
+        self.assertNotEqual(first.room_id, other.room_id)
+        self.assertEqual(ChatRoom.objects.filter(is_group = False).count(), 2)
+        self.assertEqual(ChatRoom.objects.get(id = first.room_id).members.count(), 2)
+
+IN_MEMORY_CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
+
+from django.test import TransactionTestCase
+
+@override_settings(CHANNEL_LAYERS = IN_MEMORY_CHANNEL_LAYERS, **TEST_SETTINGS)
+class ChatConsumerTests(TransactionTestCase):
+    def setUp(self):
+        from channels.layers import channel_layers
+        channel_layers.backends.clear() # Picks Up The In-Memory Layer
+
+        self.owner = make_user("owner")
+        self.anna = make_user("anna")
+        self.boris = make_user("boris")
+
+    def communicator(self, user, path):
+        from channels.routing import URLRouter
+        from channels.testing import WebsocketCommunicator
+        from rest_framework_simplejwt.tokens import AccessToken
+        from app.routing import websocket_urlpatterns
+
+        return WebsocketCommunicator(URLRouter(websocket_urlpatterns), f"{path}?token={AccessToken.for_user(user)}")
+
+    def test_dm_over_legacy_route_sends_room_fields_and_edit_works(self):
+        from asgiref.sync import async_to_sync
+        from app.models import Chat
+
+        async def scenario():
+            owner_socket = self.communicator(self.owner, "/ws/chat/anna/")
+            anna_socket = self.communicator(self.anna, "/ws/chat/owner/")
+            self.assertTrue((await owner_socket.connect())[0])
+            self.assertTrue((await anna_socket.connect())[0])
+
+            await owner_socket.send_json_to({"action": "new", "message": "Ahoj"})
+            event = await anna_socket.receive_json_from(timeout = 5)
+            await owner_socket.receive_json_from(timeout = 5)
+
+            # Edit Used To Crash Because The Room Refactor Dropped self.receiver
+            await owner_socket.send_json_to({"action": "edit", "chat_id": event["chat_id"], "message": "Ahoj!"})
+            edit_event = await anna_socket.receive_json_from(timeout = 5)
+
+            await owner_socket.disconnect()
+            await anna_socket.disconnect()
+            return event, edit_event
+
+        event, edit_event = async_to_sync(scenario)()
+
+        self.assertEqual(event["sender_username"], "owner")
+        self.assertEqual(event["message_type"], "text")
+        self.assertIsNotNone(event["room_id"])
+        self.assertEqual(edit_event["action"], "edit")
+
+        message = Chat.objects.get(id = event["chat_id"])
+        self.assertEqual(message.receiver_id, self.anna.id) # The Website Still Finds DM Messages By Receiver
+        self.assertEqual(message.content, "Ahoj!")
+
+    def test_group_message_reaches_members_and_notifications(self):
+        from asgiref.sync import async_to_sync
+        from channels.testing import WebsocketCommunicator
+        from app.chat_rooms import create_group_chat
+        from app.consumers import NotificationConsumer
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id, self.boris.id])
+
+        async def scenario():
+            owner_socket = self.communicator(self.owner, f"/ws/chat/room/{room.id}/")
+            notifications = WebsocketCommunicator(NotificationConsumer.as_asgi(), f"/ws/notifications/?token={AccessToken.for_user(self.boris)}")
+            self.assertTrue((await owner_socket.connect())[0])
+            self.assertTrue((await notifications.connect())[0])
+
+            await owner_socket.send_json_to({"action": "new", "message": "Ahojte!"})
+            event = await owner_socket.receive_json_from(timeout = 5)
+            notification = await notifications.receive_json_from(timeout = 5)
+
+            await owner_socket.disconnect()
+            await notifications.disconnect()
+            return event, notification
+
+        event, notification = async_to_sync(scenario)()
+
+        self.assertEqual(event["room_id"], room.id)
+        self.assertEqual(notification["room_id"], room.id)
+        self.assertTrue(notification["is_group"])
+        self.assertEqual(notification["room_name"], "Partia")
+
+    def test_non_member_cannot_join_group_room(self):
+        from asgiref.sync import async_to_sync
+        from app.chat_rooms import create_group_chat
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id])
+
+        async def scenario():
+            socket = self.communicator(self.boris, f"/ws/chat/room/{room.id}/")
+            connected, _code = await socket.connect()
+            await socket.disconnect()
+            return connected
+
+        self.assertFalse(async_to_sync(scenario)())
+
+    def test_added_members_are_broadcast_as_system_event(self):
+        from asgiref.sync import async_to_sync, sync_to_async
+        from app.chat_rooms import add_group_members, broadcast_system_message, create_group_chat
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id])
+
+        def add_boris():
+            added_users, system_message = add_group_members(self.anna, room, [self.boris.id])
+            broadcast_system_message(room, system_message)
+
+        async def scenario():
+            socket = self.communicator(self.owner, f"/ws/chat/room/{room.id}/")
+            self.assertTrue((await socket.connect())[0])
+            await sync_to_async(add_boris)()
+            event = await socket.receive_json_from(timeout = 5)
+            await socket.disconnect()
+            return event
+
+        event = async_to_sync(scenario)()
+
+        self.assertEqual(event["action"], "system")
+        self.assertEqual(event["message"], "@anna pridal používateľa @boris")
+        self.assertEqual(event["added_users"][0]["username"], "boris")
+
+class ChatRoomManagementTests(SecurityTestCase):
+    def setUp(self):
+        import tempfile
+        from app.chat_rooms import create_group_chat
+
+        super().setUp()
+        self.media_root = tempfile.mkdtemp()
+        self.media_override = override_settings(MEDIA_ROOT = self.media_root)
+        self.media_override.enable()
+
+        self.owner = make_user("owner")
+        self.anna = make_user("anna")
+        self.boris = make_user("boris")
+        self.room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id, self.boris.id])
+
+    def tearDown(self):
+        import shutil
+
+        self.media_override.disable()
+        shutil.rmtree(self.media_root, ignore_errors = True)
+        super().tearDown()
+
+    def kick(self, actor, user_id):
+        self.api.force_authenticate(actor)
+        return self.api.post("/native-api/remove-chat-room-member/", {"room_id": self.room.id, "user_id": user_id}, format = "json")
+
+    def image_upload(self, size = (1200, 800), name = "photo.png"):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        buffer = io.BytesIO()
+        Image.new("RGBA", size, (40, 120, 220, 255)).save(buffer, format = "PNG")
+        return SimpleUploadedFile(name, buffer.getvalue(), content_type = "image/png")
+
+    def test_admin_removes_member_with_system_message(self):
+        from app.models import Chat, ChatRoomMember
+
+        response = self.kick(self.owner, self.boris.id)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["room"]["members_count"], 2)
+        self.assertFalse(ChatRoomMember.objects.filter(room = self.room, user = self.boris).exists())
+        self.assertEqual(Chat.objects.filter(room = self.room, message_type = "system").latest("id").content, "@owner odstránil používateľa @boris")
+
+        # The Removed Person Can't Open The Group Anymore
+        self.api.force_authenticate(self.boris)
+        self.assertEqual(self.api.get(f"/native-api/get-chat-room/{self.room.id}/").status_code, 404)
+
+    def test_member_cannot_remove_and_admins_are_protected(self):
+        self.assertEqual(self.kick(self.anna, self.boris.id).status_code, 403) # Not An Admin
+        self.assertEqual(self.kick(self.owner, self.owner.id).status_code, 400) # Themself
+        self.assertEqual(self.kick(self.anna, self.owner.id).status_code, 403)
+        self.assertEqual(self.kick(self.owner, make_user("outsider").id).status_code, 400) # Not A Member
+
+    def test_admin_sets_resized_avatar_and_can_remove_it(self):
+        from PIL import Image
+
+        self.api.force_authenticate(self.owner)
+        response = self.api.post("/native-api/change-chat-room-avatar/", {"room_id": self.room.id, "avatar": self.image_upload()}, format = "multipart")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.room.refresh_from_db()
+        self.assertTrue(self.room.avatar.name.startswith("chat_avatars/"))
+        self.assertEqual(response.data["room"]["avatar"], self.room.avatar.url)
+
+        with Image.open(self.room.avatar.path) as stored:
+            self.assertEqual(stored.format, "JPEG")
+            self.assertLessEqual(max(stored.size), 512)
+
+        old_path = self.room.avatar.path
+        response = self.api.post("/native-api/change-chat-room-avatar/", {"room_id": self.room.id, "remove": "true"}, format = "multipart")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.room.refresh_from_db()
+        self.assertFalse(self.room.avatar)
+        self.assertIsNone(response.data["room"]["avatar"])
+        self.assertFalse(Path(old_path).exists()) # The Old File Is Deleted
+
+    def test_avatar_rejects_members_and_fake_images(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        self.api.force_authenticate(self.anna)
+        self.assertEqual(self.api.post("/native-api/change-chat-room-avatar/", {"room_id": self.room.id, "avatar": self.image_upload()}, format = "multipart").status_code, 403)
+
+        self.api.force_authenticate(self.owner)
+        fake = SimpleUploadedFile("evil.png", b"<html><script>alert(1)</script></html>", content_type = "image/png")
+        self.assertEqual(self.api.post("/native-api/change-chat-room-avatar/", {"room_id": self.room.id, "avatar": fake}, format = "multipart").status_code, 400)
+
+@override_settings(CHANNEL_LAYERS = IN_MEMORY_CHANNEL_LAYERS, **TEST_SETTINGS)
+class ChatRoomRemovalSocketTests(TransactionTestCase):
+    def setUp(self):
+        from channels.layers import channel_layers
+        channel_layers.backends.clear()
+
+        self.owner = make_user("owner")
+        self.anna = make_user("anna")
+
+    def test_removed_member_is_told_and_disconnected(self):
+        from asgiref.sync import async_to_sync, sync_to_async
+        from channels.routing import URLRouter
+        from channels.testing import WebsocketCommunicator
+        from rest_framework_simplejwt.tokens import AccessToken
+        from app.chat_rooms import broadcast_system_message, create_group_chat, remove_group_member
+        from app.routing import websocket_urlpatterns
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id])
+
+        def kick_anna():
+            _removed_user, system_message = remove_group_member(self.owner, room, self.anna.id)
+            broadcast_system_message(room, system_message)
+
+        async def scenario():
+            socket = WebsocketCommunicator(URLRouter(websocket_urlpatterns), f"/ws/chat/room/{room.id}/?token={AccessToken.for_user(self.anna)}")
+            self.assertTrue((await socket.connect())[0])
+            await sync_to_async(kick_anna)()
+            event = await socket.receive_json_from(timeout = 5)
+            closed = await socket.receive_output(timeout = 5)
+            await socket.disconnect()
+            return event, closed
+
+        event, closed = async_to_sync(scenario)()
+
+        self.assertEqual(event["removed_user_ids"], [self.anna.id])
+        self.assertEqual(closed["type"], "websocket.close")

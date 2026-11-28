@@ -14,24 +14,12 @@ def save_google_user(sender, request, sociallogin, **kwargs):
         data = sociallogin.account.extra_data
         
         google_id = data.get("sub") or data.get("id") # Newer allauth Versions Store The OpenID "sub" Claim
-        email = data.get("email")
-        first_name = data.get("given_name")
-        last_name = data.get("family_name")
+        user_obj = sociallogin.user # The Local Account The Google Account Was Just Connected To
 
-        user_obj, created = Users.objects.get_or_create(
-            email_address = email,
-            
-            defaults = {
-                "first_name": first_name,
-                "last_name": last_name,
-                "password": "",
-                "google_id": google_id,
-            }
-        )
-
-        if not user_obj.google_id:
+        # Links The Google Account To That Exact User (Looking It Up By E-mail Crashed With MultipleObjectsReturned, Because E-mail Addresses Aren't Unique)
+        if google_id and user_obj and user_obj.pk and not user_obj.google_id:
+            Users.objects.filter(pk = user_obj.pk).update(google_id = google_id)
             user_obj.google_id = google_id
-            user_obj.save()
 
 # Pages Warming Up
 def updateCacheOnChange(sender, instance, **kwargs):

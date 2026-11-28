@@ -397,3 +397,28 @@ def clean_post_comment(post, comment, parent_id):
         raise CommentValidationError("invalid_parent")
 
     return comment, parent_id
+
+####################
+# Account Statuses #
+####################
+
+def is_moderation_suspended(user):
+    """
+    True when a moderator or the report threshold suspended the account (only logging in must not lift that).
+
+    Both a ban and a self-requested deletion set account_status = "suspended". A ban stamps suspension_time
+    (and leaves last_login alone), a deletion request stamps last_login (and leaves suspension_time alone),
+    so whichever happened last decides. A user who was banned once and later asked for deletion can still
+    log in to cancel it, and a ban issued during the 30-day deletion window still holds.
+    """
+    if user.account_status != "suspended" or not user.suspension_time:
+        return False
+
+    return not user.last_login or user.suspension_time >= user.last_login
+
+def clean_language(language):
+    """Returns the language if the site supports it, otherwise English (the Users.language default)."""
+    from django.conf import settings
+
+    supported = {code for code, _name in settings.LANGUAGES}
+    return language if isinstance(language, str) and language in supported else "en"

@@ -2,7 +2,7 @@ import json
 from app.templatetags.filters import article_image_version
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
-from .models import Users, Post, Chat, MessageReaction, ChatAttachment, VoiceMessage, MutedUser, Articles
+from .models import Users, Post, ChatRoom, ChatRoomMember, Chat, MessageReaction, ChatAttachment, VoiceMessage, MutedUser, Articles
 from django.db import transaction
 from rest_framework_simplejwt.tokens import AccessToken
 from urllib.parse import parse_qs
@@ -12,11 +12,14 @@ from django.conf import settings
 from django.http.request import validate_host
 from urllib.parse import urlparse
 from .security import visible_posts_q
+from .chat_rooms import GroupChatError, get_dm_partner, get_or_create_dm_room, room_group_name, touch_room, serialize_reply_preview
 from django.db.models import Avg
+from django.utils import timezone as django_timezone
 
 MAX_MESSAGE_LENGTH = 250 # Mirrors Chat.content max_length
 MAX_EMOJI_LENGTH = 10 # Mirrors MessageReaction.emoji max_length
 MAX_ATTACHMENTS_PER_MESSAGE = 10
+REPLYABLE_ACTIONS = {"new", "send_attachment", "send_voice_message"} # Actions That Accept An Optional "reply_on" (Chat ID)
 
 # Function For Check The Origin Of A Cookie-Authenticated WebSocket (Cross-Site WebSocket Hijacking Protection)
 def is_same_site_origin(scope):
@@ -59,9 +62,9 @@ def clean_text(value):
 class ChatConsumer(AsyncWebsocketConsumer):
     # Function For Connect
     async def connect(self):
-        self.receiver_username = self.scope["url_route"]["kwargs"]["username"] # Gets The Receiver's Username
-
         self.sender = None
+        self.room = None
+        self.receiver = None # The Other Member Of A DM Room (None In Group Chats)
 
         # Cookie (Session) Auth Is Only Accepted From Our Own Origin, Otherwise Any Website Could Open The Socket With The Victim's Cookies
         if is_same_site_origin(self.scope):
@@ -79,16 +82,26 @@ class ChatConsumer(AsyncWebsocketConsumer):
             await self.close()
             return
 
-        self.receiver = await self.get_user_by_username(self.receiver_username) # Gets The Receiver
+        kwargs = self.scope["url_route"]["kwargs"]
+
+        # Unified Room Connection For DMs And Groups (ws/chat/room/<room_id>/)
+        if "room_id" in kwargs:
+            self.room = await self.get_room_for_member(kwargs["room_id"])
+
+        # Legacy 1-on-1 Connection (ws/chat/<username>/, Used By The Website And Older App Versions)
+        elif "username" in kwargs:
+            receiver = await self.get_user_by_username(kwargs["username"]) # Gets The Receiver
+
+            if receiver:
+                self.room = await self.get_or_create_dm_room(receiver)
 
         # Closes The Connection
-        if not self.receiver:
+        if not self.room:
             await self.close()
             return
 
-        sorted_ids = sorted([self.sender.id, self.receiver.id]) # Sorts IDs Of Users
-
-        self.room_group_name = f"chat_{sorted_ids[0]}_{sorted_ids[1]}" # Creates The Room Group Name
+        self.receiver = await self.get_dm_partner()
+        self.room_group_name = room_group_name(self.room.id) # Unified Channel Group For Both DMs And Groups
 
         # Adds The Group
         await self.channel_layer.group_add(
@@ -120,14 +133,73 @@ class ChatConsumer(AsyncWebsocketConsumer):
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             await self.send_error("invalid_payload")
 
-        except (Post.DoesNotExist, Chat.DoesNotExist, PermissionError):
+        except (Post.DoesNotExist, Articles.DoesNotExist, Chat.DoesNotExist, PermissionError):
             await self.send_error("not_allowed")
 
     async def send_error(self, code):
         await self.send(text_data = json.dumps({"action": "error", "error": code}))
 
+    # Function For Send A New Message To The Room And Notify The Members Who Didn't Mute The Sender
+    async def broadcast_new_message(self, chat_id, formatted_time, message_type, notification_message, message = None, attachments = None, post = None, voice_message = None, article = None, reply_on = None):
+        recipient_ids = await self.get_notification_recipient_ids()
+
+        for recipient_id in recipient_ids:
+            # Sends Data To The Recipient's Notification Channel
+            await self.channel_layer.group_send(
+                f"user_{recipient_id}_notifications",
+
+                {
+                    "type": "new_message_notification", # Calls The Function "New Message Notification"
+                    "chat_id": chat_id,
+                    "room_id": self.room.id,
+                    "is_group": self.room.is_group,
+                    "room_name": self.room.name,
+                    "message": notification_message,
+                    "sender_id": self.sender.id,
+                    "sender_username": self.sender.username,
+                    "sender_profile_picture_name": self.sender.profile_picture_name
+                }
+            )
+
+        # Sends Data Back To The Front-End
+        await self.channel_layer.group_send(
+            self.room_group_name,
+
+            {
+                "type": "new", # Calls The Function "New"
+                "chat_id": chat_id,
+                "room_id": self.room.id,
+                "message_type": message_type,
+                "reply_on": reply_on,
+                "message": message,
+                "attachments": attachments or [],
+                "post": post,
+                "voice_message": voice_message,
+                "article": article,
+                "formatted_time": formatted_time,
+                "sender_id": self.sender.id,
+                "sender_username": self.sender.username,
+                "sender_profile_picture_name": self.sender.profile_picture_name
+            }
+        )
+
     async def handle_action(self, json_data):
         action = json_data.get("action", "new") # Gets The Action (New By Default)
+
+        # Someone Removed From A Group Can't Keep Using A Socket That Was Open Before
+        if self.room.is_group and not await self.is_room_member():
+            await self.send_error("not_allowed")
+            return await self.close()
+
+        # Optional Reply Target, It Must Be A Message Of This Same Conversation (Otherwise Any Message Could Be Quoted Into Any Room)
+        reply_on = None
+        reply_on_data = None
+
+        if action in REPLYABLE_ACTIONS and json_data.get("reply_on") is not None:
+            reply_on, reply_on_data = await self.get_reply_target(int(json_data["reply_on"]))
+
+            if reply_on is None:
+                return await self.send_error("invalid_reply")
 
         # New Message Action
         if action == "new":
@@ -136,44 +208,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if message is None:
                 return await self.send_error("invalid_message")
 
-            new_chat = await self.save_message(message) # Saves The Message
+            new_chat = await self.save_message(message, reply_on) # Saves The Message
 
-            receiver_id = self.receiver.id # Gets The Receiver ID
-            receiver_group_name = f"user_{receiver_id}_notifications" # Gets The Receiver Group Name
-
-            is_muted = await self.is_user_muted(user = self.receiver, muted_user = self.sender) # Gets The Information If The User Is Muted
-
-            if not is_muted:
-                # Sends Data To The Notification Channel
-                await self.channel_layer.group_send(
-                    receiver_group_name,
-
-                    {
-                        "action": "new_message_notification",
-                        "type": "new_message_notification", # Calls The Function "New Message Notification"
-                        "chat_id": new_chat.id, # Stores The Chat ID To The Event
-                        "message": message, # Stores The Message To The Event
-                        "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                        "sender_username": self.sender.username, # Stores The Sender's Username To The Event
-                        "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                    }
-                )
-
-            # Sends Data Back To The Front-End
-            await self.channel_layer.group_send(
-                self.room_group_name,
-
-                {
-                    "type": "new", # Calls The Function "New"
-                    "chat_id": new_chat.id, # Stores The Chat ID To The Event
-                    "message": message, # Stores The Message To The Event
-                    "attachments": [],
-                    "post": None, # No Shared Post (Plain Message)
-                    "formatted_time": new_chat.formatted_time, # Stores The Chat Formatted Time To The Event
-                    "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                    "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                }
-            )
+            await self.broadcast_new_message(new_chat.id, new_chat.formatted_time, "text", message, message = message, reply_on = reply_on_data)
 
         # Edit Message Action
         elif action == "edit":
@@ -187,16 +224,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if not await self.edit_message(chat_id, message):
                 return await self.send_error("not_allowed")
 
-            # Sends Data Back To The Front-End
-            await self.channel_layer.group_send(
-                self.room_group_name,
-
-                {
-                    "type": "edit", # Calls The Function "Edit"
-                    "chat_id": chat_id, # Stores The Chat ID To The Event
-                    "message": message # Stores The Message To The Event
-                }
-            )
+            await self.channel_layer.group_send(self.room_group_name, {"type": "edit", "chat_id": chat_id, "message": message})
 
         # Delete Message Action
         elif action == "delete":
@@ -205,15 +233,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if not await self.delete_message(chat_id):
                 return await self.send_error("not_allowed")
 
-            # Sends Data Back To The Front-End
-            await self.channel_layer.group_send(
-                self.room_group_name,
-
-                {
-                    "type": "delete", # Calls The Function "Delete"
-                    "chat_id": chat_id # Stores The Chat ID To The Event
-                }
-            )
+            await self.channel_layer.group_send(self.room_group_name, {"type": "delete", "chat_id": chat_id})
 
         # Adds The Message Reaction Action
         elif action == "add_reaction":
@@ -223,22 +243,10 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if not isinstance(emoji, str) or not emoji.strip() or len(emoji) > MAX_EMOJI_LENGTH:
                 return await self.send_error("invalid_emoji")
 
-            new_reaction = await self.add_reaction_to_message(chat_id, emoji) # Adds The Reaction To Message
-
-            if not new_reaction:
+            if not await self.add_reaction_to_message(chat_id, emoji):
                 return await self.send_error("not_allowed")
 
-            # Sends Data Back To The Front-End
-            await self.channel_layer.group_send(
-                self.room_group_name,
-
-                {
-                    "type": "add_reaction", # Calls The Function "Add Reaction"
-                    "chat_id": chat_id, # Stores The Chat ID To The Event
-                    "emoji": emoji, # Stores The Emoji To The Event
-                    "emoji_sender_username": self.sender.username # Stores The Emoji Sender's Username To The Event
-                }
-            )
+            await self.channel_layer.group_send(self.room_group_name, {"type": "add_reaction", "chat_id": chat_id, "emoji": emoji, "emoji_sender_username": self.sender.username})
 
         # Removes The Message Reaction Action
         elif action == "remove_reaction":
@@ -248,24 +256,15 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if not isinstance(emoji, str):
                 return await self.send_error("invalid_emoji")
 
-            if not await self.remove_reaction_from_message(chat_id, emoji): # Removes The Reaction From Message
+            if not await self.remove_reaction_from_message(chat_id, emoji):
                 return
 
-            # Sends Data Back To The Front-End
-            await self.channel_layer.group_send(
-                self.room_group_name,
-
-                {
-                    "type": "remove_reaction", # Calls The Function "Remove Reaction"
-                    "chat_id": chat_id, # Stores The Chat ID To The Event
-                    "emoji": emoji # Stores The Emoji To The Event
-                }
-            )
+            await self.channel_layer.group_send(self.room_group_name, {"type": "remove_reaction", "chat_id": chat_id, "emoji": emoji})
 
         # Mark As Read Message Action
         elif action == "mark_as_read":
-            await self.mark_messages_as_read() # Mark Messages As Read
-            
+            await self.mark_messages_as_read()
+
         # Send Attachment Action
         elif action == "send_attachment":
             attachment_ids = json_data.get("attachment_ids") # Gets The Attachment IDs
@@ -281,92 +280,23 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if raw_message and message is None:
                 return await self.send_error("invalid_message")
 
-            new_chat = await self.save_attachments(message, attachment_ids)
+            new_chat = await self.save_attachments(message, attachment_ids, reply_on)
 
             if not new_chat:
                 return await self.send_error("not_allowed")
 
-            receiver_id = self.receiver.id # Gets The Receiver ID
-            receiver_group_name = f"user_{receiver_id}_notifications" # Gets The Receiver Group Name
-
-            is_muted = await self.is_user_muted(user = self.receiver, muted_user = self.sender) # Gets The Information If The User Is Muted
-
-            if not is_muted:
-                # Sends Data To The Notification Channel
-                await self.channel_layer.group_send(
-                    receiver_group_name,
-                    
-                    {
-                        "action": "new_message_notification",
-                        "type": "new_message_notification", # Calls The Function "New Message Notification"
-                        "chat_id": new_chat.id, # Stores The Chat ID To The Event
-                        "message": message or str(_("Nové prílohy")), # Stores The Message To The Event
-                        "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                        "sender_username": self.sender.username, # Stores The Sender's Username To The Event
-                        "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                    }
-                )
-
             attachments_data = await self.get_attachments_data(new_chat) # Gets The Attachments Data
 
-            await self.channel_layer.group_send(
-                self.room_group_name,
-                {
-                    "type": "new", # Calls The Function "New"
-                    "chat_id": new_chat.id, # Stores The Chat ID To The Event
-                    "message": message, # Stores The Message To The Event
-                    "attachments": attachments_data, # Stores The Attachments To The Event
-                    "post": None, # No Shared Post (Plain Message)
-                    "formatted_time": new_chat.formatted_time, # Stores The Chat Formatted Time To The Event
-                    "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                    "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                }
-            )
+            await self.broadcast_new_message(new_chat.id, new_chat.formatted_time, "text", message or str(_("Nové prílohy")), message = message, attachments = attachments_data, reply_on = reply_on_data)
 
         # Share Post Action
         elif action == "share_post":
             post_id = str(json_data["post_id"]) # Gets The Post ID (Public ID)
 
             new_chat = await self.share_post(post_id) # Shares The Post (Raises Post.DoesNotExist If The Sender Can't See It)
-
-            receiver_id = self.receiver.id # Gets The Receiver ID
-            receiver_group_name = f"user_{receiver_id}_notifications" # Gets The Receiver Group Name
-            
             notification_message = str(_("Zdielaný príspevok od %(post_creator_username)s") % {"post_creator_username": new_chat["post"]["user"]["username"]})
 
-            is_muted = await self.is_user_muted(user = self.receiver, muted_user = self.sender) # Gets The Information If The User Is Muted
-
-            if not is_muted:
-                # Sends Data To The Notification Channel
-                await self.channel_layer.group_send(
-                    receiver_group_name,
-
-                    {
-                        "action": "new_message_notification",
-                        "type": "new_message_notification", # Calls The Function "New Message Notification"
-                        "chat_id": new_chat["id"], # Stores The Chat ID To The Event
-                        "message": notification_message, # Stores The Message To The Event
-                        "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                        "sender_username": self.sender.username, # Stores The Sender's Username To The Event
-                        "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                    }
-                )
-
-            # Sends Data Back To The Front-End
-            await self.channel_layer.group_send(
-                self.room_group_name,
-
-                {
-                    "type": "new", # Calls The Function "New"
-                    "chat_id": new_chat["id"], # Stores The Chat ID To The Event
-                    "message": None, # Stores The Message To The Event
-                    "attachments": [],
-                    "post": new_chat["post"], # Stores The Post To The Event
-                    "formatted_time": new_chat["formatted_time"], # Stores The Chat Formatted Time To The Event
-                    "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                    "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                }
-            )
+            await self.broadcast_new_message(new_chat["id"], new_chat["formatted_time"], "post", notification_message, post = new_chat["post"])
 
         # Send Voice Message
         elif action == "send_voice_message":
@@ -375,137 +305,65 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if not voice_message_id:
                 return await self.send_error("invalid_attachments")
 
-            new_chat = await self.save_voice_message(voice_message_id)
+            new_chat = await self.save_voice_message(voice_message_id, reply_on)
 
             if not new_chat:
                 return await self.send_error("not_allowed")
 
-            receiver_id = self.receiver.id # Gets The Receiver ID
-            receiver_group_name = f"user_{receiver_id}_notifications" # Gets The Receiver Group Name
-
-            is_muted = await self.is_user_muted(user = self.receiver, muted_user = self.sender) # Gets The Information If The User Is Muted
-
-            if not is_muted:
-                # Sends Data To The Notification Channel
-                await self.channel_layer.group_send(
-                    receiver_group_name,
-                    
-                    {
-                        "action": "new_message_notification",
-                        "type": "new_message_notification", # Calls The Function "New Message Notification"
-                        "chat_id": new_chat.id, # Stores The Chat ID To The Event
-                        "message": str(_("Nová hlasová správa")), # Stores The Message To The Event
-                        "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                        "sender_username": self.sender.username, # Stores The Sender's Username To The Event
-                        "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                    }
-                )
-
             voice_message_data = await self.get_voice_message_data(new_chat) # Gets The Voice Message Data
 
-            await self.channel_layer.group_send(
-                self.room_group_name,
-                {
-                    "type": "new", # Calls The Function "New"
-                    "chat_id": new_chat.id, # Stores The Chat ID To The Event
-                    "message": "", # Stores The Message To The Event
-                    "attachments": [],
-                    "post": None, # No Shared Post (Plain Message)
-                    "voice_message": voice_message_data, # Stores The Attachments To The Event
-                    "formatted_time": new_chat.formatted_time, # Stores The Chat Formatted Time To The Event
-                    "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                    "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                }
-            )
+            await self.broadcast_new_message(new_chat.id, new_chat.formatted_time, "voice", str(_("Nová hlasová správa")), message = "", voice_message = voice_message_data, reply_on = reply_on_data)
 
         # Share Article Action
         elif action == "share_article":
-            article_id = str(json_data["article_id"]) # Gets The Article ID (Public ID)
+            article_id = str(json_data["article_id"]) # Gets The Article ID
 
-            new_chat = await self.share_article(article_id) # Shares The Article (Raises Article.DoesNotExist If The Sender Can't See It)
-
-            receiver_id = self.receiver.id # Gets The Receiver ID
-            receiver_group_name = f"user_{receiver_id}_notifications" # Gets The Receiver Group Name
-            
+            new_chat = await self.share_article(article_id) # Shares The Article (Raises Articles.DoesNotExist For An Unknown Article)
             notification_message = str(_("Zdielaný článok: %(article_title)s") % {"article_title": new_chat["article"]["title"]})
 
-            is_muted = await self.is_user_muted(user = self.receiver, muted_user = self.sender) # Gets The Information If The User Is Muted
-
-            if not is_muted:
-                # Sends Data To The Notification Channel
-                await self.channel_layer.group_send(
-                    receiver_group_name,
-
-                    {
-                        "action": "new_message_notification",
-                        "type": "new_message_notification", # Calls The Function "New Message Notification"
-                        "chat_id": new_chat["id"], # Stores The Chat ID To The Event
-                        "message": notification_message, # Stores The Message To The Event
-                        "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                        "sender_username": self.sender.username, # Stores The Sender's Username To The Event
-                        "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                    }
-                )
-
-            # Sends Data Back To The Front-End
-            await self.channel_layer.group_send(
-                self.room_group_name,
-
-                {
-                    "type": "new", # Calls The Function "New"
-                    "chat_id": new_chat["id"], # Stores The Chat ID To The Event
-                    "message": None, # Stores The Message To The Event
-                    "attachments": [],
-                    "article": new_chat["article"], # Stores The Article To The Event
-                    "formatted_time": new_chat["formatted_time"], # Stores The Chat Formatted Time To The Event
-                    "sender_id": self.sender.id, # Stores The Sender's ID To The Event
-                    "sender_profile_picture_name": self.sender.profile_picture_name # Stores The Sender's Profile Picture Name To The Event
-                }
-            )
-
-    @database_sync_to_async
-    def get_attachments_data(self, chat):
-        return [
-            {
-                "attachment_url": one_attachment.file.url,
-                "attachment_thumbnail": one_attachment.thumbnail.url if one_attachment.thumbnail else None,
-                "attachment_type": one_attachment.type,
-                "original_filename": one_attachment.original_filename,
-                "original_size": one_attachment.original_size,
-                "compressed_size": one_attachment.compressed_size
-            }
-
-            for one_attachment in chat.attachments.all()
-        ]
-
-    @database_sync_to_async
-    def get_voice_message_data(self, chat):
-        voice_message = chat.voice_message.first() # Gets The Voice Message
-
-        if not voice_message or not voice_message.file:
-            return None
-
-        return {
-            "id": voice_message.id,
-            "file": voice_message.file.name if voice_message.file else None,
-            "duration": voice_message.duration,
-            "waveform": voice_message.waveform or []
-        }
+            await self.broadcast_new_message(new_chat["id"], new_chat["formatted_time"], "article", notification_message, article = new_chat["article"])
 
     # Function For Send Data Of The New Message To The Front-End
     async def new(self, event):
         await self.send(text_data = json.dumps({
             "action": "new",
             "chat_id": event["chat_id"],
+            "room_id": event.get("room_id"),
+            "message_type": event.get("message_type", "text"),
+            "reply_on": event.get("reply_on"),
             "message": event["message"],
+            "content": event["message"],
             "attachments": event.get("attachments", []),
             "post": event.get("post", None),
             "voice_message": event.get("voice_message", None),
             "article": event.get("article", None),
             "formatted_time": event["formatted_time"],
             "sender_id": event["sender_id"],
+            "sender_username": event.get("sender_username"),
             "sender_profile_picture_name": event["sender_profile_picture_name"]
         }))
+
+    # Function For Send A System Message (Members Added, Group Created) To The Front-End
+    async def system(self, event):
+        await self.send(text_data = json.dumps({
+            "action": "system",
+            "message_type": "system",
+            "room_id": event["room_id"],
+            "message_id": event["message_id"],
+            "chat_id": event["message_id"],
+            "message": event["message"],
+            "content": event["message"],
+            "formatted_time": event.get("formatted_time", ""),
+            "sender_id": event.get("sender_id"),
+            "added_users": event.get("added_users", []),
+            "removed_user_ids": event.get("removed_user_ids", []),
+            "avatar_changed": event.get("avatar_changed", False),
+            "avatar": event.get("avatar")
+        }))
+
+        # A Removed Member Sees Why, Then Their Socket Closes
+        if self.sender.id in event.get("removed_user_ids", []):
+            await self.close()
 
     # Function For Send Data Of The Edited Message To The Front-End
     async def edit(self, event):
@@ -539,6 +397,106 @@ class ChatConsumer(AsyncWebsocketConsumer):
             "emoji": event["emoji"]
         }))
 
+    # ---------- Room ----------
+
+    # Function For Get The Room If The Sender Is Its Member
+    @database_sync_to_async
+    def get_room_for_member(self, room_id):
+        return ChatRoom.objects.filter(id = int(room_id), members__user = self.sender).first()
+
+    # Function For Get The Information If The Sender Is Still A Member Of The Room
+    @database_sync_to_async
+    def is_room_member(self):
+        return ChatRoomMember.objects.filter(room = self.room, user = self.sender).exists()
+
+    # Function For Get (Or Create) The DM Room With The Receiver
+    @database_sync_to_async
+    def get_or_create_dm_room(self, receiver):
+        try:
+            return get_or_create_dm_room(self.sender, receiver)
+
+        except GroupChatError:
+            return None
+
+    # Function For Get The Other Member Of A DM Room
+    @database_sync_to_async
+    def get_dm_partner(self):
+        return get_dm_partner(self.room, self.sender)
+
+    # Function For Get The Members To Notify (Everyone Except The Sender And Members Who Muted The Sender)
+    @database_sync_to_async
+    def get_notification_recipient_ids(self):
+        muted_by_ids = MutedUser.objects.filter(muted_user = self.sender).values_list("user_id", flat = True)
+
+        return list(
+            ChatRoomMember.objects.filter(room = self.room)
+            .exclude(user = self.sender)
+            .exclude(user_id__in = muted_by_ids)
+            .values_list("user_id", flat = True)
+        )
+
+    # Function For Save A Message Into The Room (DMs Keep Filling The Receiver For The Website)
+    def create_chat(self, **fields):
+        new_chat = Chat.objects.create(
+            room = self.room, 
+            sender = self.sender, 
+            receiver = self.receiver, 
+            **fields
+        )
+
+        touch_room(self.room, reader = self.sender)
+        return new_chat
+
+    # Function For Get The Messages Of This Conversation Only (Room Messages And DM Messages Sent Before Rooms Existed)
+    def conversation_messages(self):
+        query = Q(room = self.room)
+
+        if self.receiver:
+            query |= Q(room__isnull = True) & (Q(sender = self.sender, receiver = self.receiver) | Q(sender = self.receiver, receiver = self.sender))
+
+        return Chat.objects.filter(query).exclude(message_type = "system")
+
+    # Function For Get The Message Being Replied To (Only From This Conversation) And Its Preview
+    @database_sync_to_async
+    def get_reply_target(self, reply_on_id):
+        reply_on = self.conversation_messages().select_related("sender").prefetch_related("attachments").filter(id = reply_on_id).first()
+
+        if reply_on is None:
+            return None, None
+
+        return reply_on, serialize_reply_preview(reply_on)
+
+    # ---------- Data ----------
+
+    @database_sync_to_async
+    def get_attachments_data(self, chat):
+        return [
+            {
+                "attachment_url": one_attachment.file.url,
+                "attachment_thumbnail": one_attachment.thumbnail.url if one_attachment.thumbnail else None,
+                "attachment_type": one_attachment.type,
+                "original_filename": one_attachment.original_filename,
+                "original_size": one_attachment.original_size,
+                "compressed_size": one_attachment.compressed_size
+            }
+
+            for one_attachment in chat.attachments.all()
+        ]
+
+    @database_sync_to_async
+    def get_voice_message_data(self, chat):
+        voice_message = chat.voice_message.first() # Gets The Voice Message
+
+        if not voice_message or not voice_message.file:
+            return None
+
+        return {
+            "id": voice_message.id,
+            "file": voice_message.file.name if voice_message.file else None,
+            "duration": voice_message.duration,
+            "waveform": voice_message.waveform or []
+        }
+
     # Function For Get The Logged In User
     @database_sync_to_async
     def get_logged_in_user(self):
@@ -569,15 +527,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
     # Function For Save The New Message
     @database_sync_to_async
-    def save_message(self, content):
-        # Saves The New Message
-        new_chat = Chat.objects.create(
-            sender = self.sender,
-            receiver = self.receiver,
-            content = content
-        )
-
-        return new_chat # Returns The New Chat
+    def save_message(self, content, reply_on = None):
+        return self.create_chat(content = content, message_type = "text", reply_on = reply_on)
 
     # Function For Edit The Message
     @database_sync_to_async
@@ -587,15 +538,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
         if not message_for_edit or message_for_edit.is_older_than_15_minutes:
             return False
 
-        # Edits The Message
-        Chat.objects.filter(
-            id = id,
-            sender = self.sender
-        ).update(
-            content = content,
-            is_edited = True
-        )
-
+        Chat.objects.filter(id = id, sender = self.sender).update(content = content, is_edited = True)
         return True
 
     # Function For Delete The Message
@@ -609,13 +552,6 @@ class ChatConsumer(AsyncWebsocketConsumer):
         message_for_deletion.delete() # Deletes The Message
         return True
 
-    # Function For Get The Messages Of This Conversation Only (Both Directions)
-    def conversation_messages(self):
-        return Chat.objects.filter(
-            Q(sender = self.sender, receiver = self.receiver) |
-            Q(sender = self.receiver, receiver = self.sender)
-        )
-
     # Function For Add The Reaction To Message
     @database_sync_to_async
     def add_reaction_to_message(self, chat_id, emoji):
@@ -625,25 +561,13 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
         with transaction.atomic():
             # Gets All Of The Logged In User's Reactions To The Message
-            user_reactions = MessageReaction.objects.filter(
-                chat_id = chat_id,
-                user = self.sender
-            ).order_by(
-                "created_at"
-            )
+            user_reactions = MessageReaction.objects.filter(chat_id = chat_id, user = self.sender).order_by("created_at")
 
             # If The User Has Already Added Maximum Of 3 Reactions
             if user_reactions.count() >= 3:
                 user_reactions.first().delete() # Deletes The Oldest Reaction
 
-            # Creates The New Reaction
-            new_reaction = MessageReaction.objects.create(
-                chat_id = chat_id,
-                user = self.sender,
-                emoji = emoji
-            )
-
-            return new_reaction # Returns The New Reaction
+            return MessageReaction.objects.create(chat_id = chat_id, user = self.sender, emoji = emoji)
 
     # Function For Remove The Reaction From Message
     @database_sync_to_async
@@ -651,28 +575,26 @@ class ChatConsumer(AsyncWebsocketConsumer):
         if not self.conversation_messages().filter(id = chat_id).exists():
             return False
 
-        # Removes The Reaction
-        deleted, _deleted_per_model = MessageReaction.objects.filter(
-            chat_id = chat_id,
-            user = self.sender,
-            emoji = emoji
-        ).delete()
-
+        deleted, _deleted_per_model = MessageReaction.objects.filter(chat_id = chat_id, user = self.sender, emoji = emoji).delete()
         return deleted > 0
 
     # Function For Mark Messages As Read
     @database_sync_to_async
     def mark_messages_as_read(self):
-        # Marks Every Unread Message As Read
-        Chat.objects.filter(
-            sender = self.receiver,
-            receiver = self.sender,
-            is_read = False
-        ).update(is_read = True)
+        # Updates The Read Timestamp For The Current User In This Room (Works For Both DMs And Groups)
+        ChatRoomMember.objects.filter(room = self.room, user = self.sender).update(last_read_at = django_timezone.now())
+
+        # Keeps 1-on-1 Read Receipts Working (Including Older Messages Without A Room)
+        if self.receiver:
+            Chat.objects.filter(
+                Q(room = self.room) | Q(room__isnull = True, sender = self.receiver),
+                receiver = self.sender,
+                is_read = False
+            ).update(is_read = True)
 
     # Function For Save The Attachments
     @database_sync_to_async
-    def save_attachments(self, content, attachment_ids):
+    def save_attachments(self, content, attachment_ids, reply_on = None):
         with transaction.atomic():
             # Only The Sender's Own, Not Yet Sent Attachments (Previously Any Attachment ID Could Be Pulled Into Any Chat)
             chat_attachments = ChatAttachment.objects.select_for_update().filter(
@@ -684,15 +606,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
             if chat_attachments.count() != len(set(attachment_ids)):
                 return None
 
-            # Saves The New Message
-            new_chat_with_attachments = Chat.objects.create(
-                sender = self.sender,
-                receiver = self.receiver,
-                content = content
-            )
-
+            new_chat_with_attachments = self.create_chat(content = content, message_type = "text", reply_on = reply_on)
             chat_attachments.update(chat = new_chat_with_attachments) # Saves The Updated Chat Attachments
-            
+
         return new_chat_with_attachments # Returns The New Chat With Attachments
 
     # Function For Save The New Message With The Shared Post
@@ -700,13 +616,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
     def share_post(self, post_id):
         # The Sender Can Only Share Posts They Are Allowed To See (Followers-Only / Private Accounts)
         post = Post.objects.filter(visible_posts_q(self.sender.id)).distinct().get(public_id = post_id) # Gets The Post
-    
-        # Saves The New Message
-        new_chat = Chat.objects.create(
-            sender = self.sender,
-            receiver = self.receiver,
-            post = post
-        )
+
+        new_chat = self.create_chat(post = post, message_type = "post")
 
         # Gets The New Chat With Shared Post
         new_chat_with_shared_post = Chat.objects.select_related(
@@ -723,13 +634,13 @@ class ChatConsumer(AsyncWebsocketConsumer):
         first_post_media = post_media_list[0] if post_media_list else None # Gets The First Post Media
 
         # Creates Valid Format Of New Chat With Shared Post For JSON Response
-        new_chat_with_shared_post_data = {
+        return {
             "id": new_chat_with_shared_post.id,
             "formatted_time": new_chat_with_shared_post.formatted_time,
 
             "post": {
                 "id": new_chat_with_shared_post.post.public_id, # Public ID (Same As The REST API), Never The Internal Database ID
-                
+
                 "user": {
                     "id": new_chat_with_shared_post.post.user.id,
                     "username": new_chat_with_shared_post.post.user.username,
@@ -753,47 +664,37 @@ class ChatConsumer(AsyncWebsocketConsumer):
                     "file": first_post_media.file.name if first_post_media.file else None,
                     "thumbnail": first_post_media.thumbnail.name if first_post_media.thumbnail else None,
                     "is_video": first_post_media.is_video
-                } if first_post_media else None           
+                } if first_post_media else None
             } if new_chat_with_shared_post.post else None
         }
 
-        return new_chat_with_shared_post_data # Returns The New Chat With Shared Post Data
-
     # Function For Save The Voice Message
     @database_sync_to_async
-    def save_voice_message(self, voice_message_id):
-        # Gets The Voice Message
-        voice_message = VoiceMessage.objects.filter(
-            id = voice_message_id,
-            sent_by = self.sender,
-            chat__isnull = True
-        ).first()
+    def save_voice_message(self, voice_message_id, reply_on = None):
+        with transaction.atomic():
+            # Gets The Voice Message (Only The Sender's Own, Not Yet Sent One)
+            voice_message = VoiceMessage.objects.select_for_update().filter(
+                id = voice_message_id,
+                sent_by = self.sender,
+                chat__isnull = True
+            ).first()
 
-        if not voice_message:
-            return None
+            if not voice_message:
+                return None
 
-        # Saves The New Message
-        new_chat_voice_message = Chat.objects.create(
-            sender = self.sender,
-            receiver = self.receiver
-        )
+            new_chat_voice_message = self.create_chat(message_type = "voice", reply_on = reply_on)
 
-        voice_message.chat = new_chat_voice_message
-        voice_message.save(update_fields = ["chat"]) # Saves The Updated Voice Message
-            
+            voice_message.chat = new_chat_voice_message
+            voice_message.save(update_fields = ["chat"]) # Saves The Updated Voice Message
+
         return new_chat_voice_message # Returns The New Chat With Voice Message
 
     # Function For Save The New Message With The Shared Article
     @database_sync_to_async
     def share_article(self, article_id):
-        article = Articles.objects.get(id = article_id) # Gets The Article
-    
-        # Saves The New Message
-        new_chat = Chat.objects.create(
-            sender = self.sender,
-            receiver = self.receiver,
-            article = article
-        )
+        article = Articles.objects.get(id = int(article_id)) # Gets The Article
+
+        new_chat = self.create_chat(article = article, message_type = "article")
 
         # Gets The New Chat With Shared Article
         new_chat_with_shared_article = Chat.objects.filter(
@@ -803,19 +704,19 @@ class ChatConsumer(AsyncWebsocketConsumer):
         ).annotate(
             average_rating = Avg("article__articlerating__rating"),
         ).first()
-        
+
         shared_article = new_chat_with_shared_article.article
 
         # Creates Valid Format Of New Chat With Shared Article For JSON Response
-        new_chat_with_shared_article_data = {
+        return {
             "id": new_chat_with_shared_article.id,
             "formatted_time": new_chat_with_shared_article.formatted_time,
-            
+
             "article": {
-                "id": shared_article.id, 
-                "title": shared_article.title, 
+                "id": shared_article.id,
+                "title": shared_article.title,
                 "description": shared_article.description,
-                "image_name": shared_article.image_name, 
+                "image_name": shared_article.image_name,
                 "image_version": article_image_version(shared_article.image_name),
                 "html_filename": shared_article.html_filename,
                 "link": shared_article.link,
@@ -825,13 +726,6 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 "average_rating": new_chat_with_shared_article.average_rating
             }
         }
-
-        return new_chat_with_shared_article_data # Returns The New Chat With Shared Article Data
-
-    # Function For Get The Information If The User Is Muted
-    @database_sync_to_async
-    def is_user_muted(self, user, muted_user):
-        return MutedUser.objects.filter(user = user, muted_user = muted_user).exists() # Checks If The Muted User Exists
 
 class NotificationConsumer(AsyncWebsocketConsumer):
     # Function For Connect
@@ -878,6 +772,9 @@ class NotificationConsumer(AsyncWebsocketConsumer):
         await self.send(text_data = json.dumps({
             "action": "new_message_notification",
             "chat_id": event["chat_id"],
+            "room_id": event.get("room_id"),
+            "is_group": event.get("is_group", False),
+            "room_name": event.get("room_name"),
             "message": event["message"],
             "sender_id": event["sender_id"],
             "sender_username": event["sender_username"],

@@ -3,7 +3,7 @@ from app.templatetags.filters import article_image_version
 from django.db.models import F, Exists, OuterRef, Value, BooleanField, Prefetch
 from django.utils.translation import gettext as _
 from django.utils import translation
-from app.models import Users, FollowRelation, SpecialBadges, UserDailyOfficialTasks, UsersReport, Activity, Reviews, ReviewReport, Articles, ArticleRating, ArticleForum, ArticleForumReport, ArticleVisitor, OfficialTrainingPlan, TrainingPlan, Exercises, OfficialTasks, CustomTasks, Transactions, Subscription, Post, PostReport, PostMedia, SeenPost, VideoView, PostForum, PostForumReport, BioLinks, Chat, MessageReaction, ChatAttachment, VoiceMessage, MutedUser, ChatSettings, ContactMessage
+from app.models import Users, ChatRoom, ChatRoomMember, FollowRelation, SpecialBadges, UserDailyOfficialTasks, UsersReport, Activity, Reviews, ReviewReport, Articles, ArticleRating, ArticleForum, ArticleForumReport, ArticleVisitor, OfficialTrainingPlan, TrainingPlan, Exercises, OfficialTasks, CustomTasks, Transactions, Subscription, Post, PostReport, PostMedia, SeenPost, VideoView, PostForum, PostForumReport, BioLinks, Chat, MessageReaction, ChatAttachment, VoiceMessage, MutedUser, ChatSettings, ContactMessage
 from ..tasks import compressImage, compressVideo, compressImageAttachment, compressVideoAttachment, compressChatBackgroundImage
 from django.conf import settings
 from django.utils import timezone
@@ -49,7 +49,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.password_validation import validate_password
 from app.forms import editAccountForm
 from app.revenuecat import RevenueCatError, syncUserSubscription
-from app.security import (issue_password_reset_code, verify_password_reset_code, clear_password_reset_code, revoke_user_refresh_tokens, visible_posts_q, EDITABLE_POST_SETTINGS, parse_bool, record_activity, ActivityValidationError, is_xp_boost_available, validate_uploaded_image, clean_bio_link, clean_post_comment, CommentValidationError)
+from app.chat_rooms import GroupChatError, GroupAdminRequiredError, get_or_create_dm_room, serialize_room, serialize_reply_preview, add_group_members, remove_group_member, change_group_avatar, broadcast_system_message, create_group_chat as create_group_chat_room
+from app.security import (issue_password_reset_code, verify_password_reset_code, clear_password_reset_code, revoke_user_refresh_tokens, visible_posts_q, EDITABLE_POST_SETTINGS, parse_bool, record_activity, ActivityValidationError, is_xp_boost_available, validate_uploaded_image, clean_bio_link, clean_post_comment, CommentValidationError, is_moderation_suspended, clean_language)
 import jwt
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
@@ -490,7 +491,7 @@ def generate_social_username(email:str) -> str:
 
     return username
 
-def get_or_create_social_user(provider:str, subject:str, email:str, first_name:str = "", last_name:str = ""):
+def get_or_create_social_user(provider:str, subject:str, email:str, first_name:str = "", last_name:str = "", language:str = "en"):
     id_field = SOCIAL_ID_FIELDS[provider]
 
     # 1. The Provider's Stable Account ID (Survives E-mail Changes And Apple's "Hide My Email" Relay Addresses)
@@ -532,6 +533,8 @@ def get_or_create_social_user(provider:str, subject:str, email:str, first_name:s
         first_name = (first_name or "")[:FIRST_NAME_MAX_LENGTH],
         last_name = (last_name or "")[:LAST_NAME_MAX_LENGTH],
         account_status = "OK",
+        language = clean_language(language), # Language Of The E-mails The Server Sends
+        is_registered_with_app = True, # Social Login Exists Only In The App
         **{id_field: subject},
     )
     user.set_unusable_password()
@@ -540,6 +543,15 @@ def get_or_create_social_user(provider:str, subject:str, email:str, first_name:s
     return user
 
 def build_social_login_response(request, user, provider:str):
+    # A Deleted Account Or One Suspended By A Moderator / Reports Can't Be Reopened By Logging In (Only A Self-Requested Deletion Is Cancelled)
+    if user.account_status == "deleted" or is_moderation_suspended(user):
+        captureError(f"{provider} login to a blocked account.\n\t- User ID: {user.id},\n\t- Account Status: {user.account_status},\n\t- IP Address: {getClientIp(request)}\n")
+
+        return Response({
+            "success": False,
+            "message": str(_("Váš účet bol odstavený."))
+        }, status = 403)
+
     user.last_login = timezone.now() # Sets The Last Login Time
     user.account_status = "OK" # Sets The Account Status
     user.save(update_fields = ["last_login", "account_status"]) # Saves The Updated User
@@ -605,6 +617,7 @@ def google_login(request):
             email = email,
             first_name = payload.get("given_name", ""),
             last_name = payload.get("family_name", ""),
+            language = request.data.get("language", "en"),
         )
 
         return build_social_login_response(request, user, "Google")
@@ -680,6 +693,7 @@ def apple_login(request):
             email = email,
             first_name = first_name if isinstance(first_name, str) else "",
             last_name = last_name if isinstance(last_name, str) else "",
+            language = request.data.get("language", "en"),
         )
 
         return build_social_login_response(request, user, "Apple")
@@ -4977,6 +4991,497 @@ def suspend_user(request):
 # Chat Page #
 #############
 
+# Function For Get The Messages Of A Conversation With Everything The App Shows (Newest First)
+def chat_messages_queryset(conversation_query, logged_in_user):
+    return Chat.objects.filter(
+        conversation_query
+    ).select_related(
+        "sender__subscription",
+        "post",
+        "article",
+        "reply_on__sender"
+    ).prefetch_related(
+        "attachments",
+        "voice_message",
+        "reply_on__attachments"
+    ).annotate(
+        # Creates The Is Sender Column (True If The Logged In User Is The Sender)
+        is_sender = Case(
+            When(sender = logged_in_user, then = True),
+            default = False,
+            output_field = BooleanField()
+        ),
+
+        post_comments_amount = Count("post__comments", filter = ~Q(post__comments__status = "hidden"), distinct = True),
+        
+        average_rating = Avg("article__articlerating__rating")
+    ).prefetch_related(
+        "message_reactions__user"
+    ).order_by(
+        "-created_at"
+    )
+
+# Function For The Data Of One Message (Same Shape In DMs And Group Chats)
+def serialize_chat_message(one_chat):
+    return {
+        "id": one_chat.id, 
+
+        "room_id": one_chat.room_id,
+        "message_type": one_chat.message_type,
+        "reply_on": serialize_reply_preview(one_chat.reply_on), # Quoted Message (None When It Isn't A Reply Or The Original Was Deleted)
+
+        "sender": {
+            "id": one_chat.sender.id,
+            "username": one_chat.sender.username, # Shown Above Messages In Group Chats
+            "profile_picture_name": one_chat.sender.profile_picture_name,
+
+            "subscription": {
+                "is_active": one_chat.sender.subscription.is_active
+            } if hasattr(one_chat.sender, "subscription") else None
+        } if one_chat.sender else None,
+
+        "content": one_chat.content, 
+
+        "attachments": [
+            {
+                "attachment_url": one_attachment.file.url,
+                "attachment_thumbnail": one_attachment.thumbnail.url if one_attachment.thumbnail else None,
+                "attachment_type": one_attachment.type,
+                "original_filename": one_attachment.original_filename,
+                "original_size": one_attachment.original_size,
+                "compressed_size": one_attachment.compressed_size
+            }
+
+            for one_attachment in one_chat.attachments.all()
+        ],
+
+        "is_read": one_chat.is_read, 
+        "is_edited": one_chat.is_edited, 
+        "formatted_time": one_chat.formatted_time, 
+        "is_sender": one_chat.is_sender,
+
+        "message_reactions": [
+            {
+                "user": {
+                    "username": one_message_reaction.user.username
+                },
+                
+                "emoji": one_message_reaction.emoji
+            }
+
+            for one_message_reaction in one_chat.message_reactions.all()
+        ],
+
+        "is_older_than_15_minutes": one_chat.is_older_than_15_minutes,
+        "is_older_than_1_day": one_chat.is_older_than_1_day,
+
+        "post": {
+            "id": one_chat.post.public_id,
+            
+            "user": {
+                "id": one_chat.post.user.id,
+                "username": one_chat.post.user.username,
+                "profile_picture_name": one_chat.post.user.profile_picture_name,
+
+                "subscription": {
+                    "is_active": one_chat.post.user.subscription.is_active
+                } if hasattr(one_chat.post.user, "subscription") and one_chat.post.user.subscription else None,
+            },
+
+            "description": one_chat.post.description if one_chat.post.description else None,
+            "public_visibility": one_chat.post.public_visibility,
+            "allow_comments": one_chat.post.allow_comments,
+            "hide_likes": one_chat.post.hide_likes,
+            "likes": one_chat.post.likes, # The Post Keeps Its Like Count In The "likes" Field
+            "comments": getattr(one_chat, "post_comments_amount", 0),
+            "created_at": one_chat.post.created_at.isoformat(),
+
+            "media": next(
+                (
+                    {
+                        "id": first_post_media.id,
+                        "file": first_post_media.file.name if first_post_media.file else None,
+                        "thumbnail": first_post_media.thumbnail.name if first_post_media.thumbnail else None,
+                        "is_video": first_post_media.is_video
+                    }
+                    
+                    for first_post_media in list(one_chat.post.media.all())[:1]
+                ),
+
+                None
+            )
+        } if one_chat.post else None,
+        
+        "voice_message": {
+            "id": voice_message.id,
+            "file": voice_message.file.name if voice_message.file else None,
+            "duration": voice_message.duration,
+            "waveform": voice_message.waveform or []
+        } if (voice_message := next(iter(one_chat.voice_message.all()), None)) and voice_message.file else None,
+        
+        "article": {
+            "id": one_chat.article.id, 
+            "title": one_chat.article.title, 
+            "description": one_chat.article.description,
+            "image_name": one_chat.article.image_name, 
+            "image_version": article_image_version(one_chat.article.image_name),
+            "html_filename": one_chat.article.html_filename,
+            "link": one_chat.article.link,
+            "categories": one_chat.article.categories,
+            "visitors": one_chat.article.visitors,
+            "creation_time": one_chat.article.creation_time,
+            "average_rating": one_chat.average_rating
+        } if one_chat.article else None
+    }
+
+# Function For Get One Page Of Messages (Returns None For An Invalid Page)
+def get_chat_messages_page(chats, logged_in_user, page_number):
+    paginator = Paginator(chats, 10) if logged_in_user and logged_in_user.data_saving_mode else Paginator(chats, 20) # Divides The Chats By Maximum 20 Per Page (10 When The Logged In User Has Data Saving Mode Enabled)
+
+    try:
+        return paginator.page(page_number)
+
+    except Exception:
+        return None
+
+# Function For The Conversations Of The Logged In User (DMs And Group Chats In One List, Newest Activity First)
+def build_chat_rooms_list(logged_in_user):
+    rooms = list(
+        ChatRoom.objects.filter(
+            members__user = logged_in_user
+        ).annotate(
+            last_message_id = Subquery(Chat.objects.filter(room = OuterRef("pk")).order_by("-created_at", "-id").values("id")[:1]),
+            members_count = Count("members", distinct = True)
+        ).filter(
+            Q(is_group = True) | Q(last_message_id__isnull = False) # An Empty DM (Only Opened, Never Written) Stays Hidden
+        )
+    )
+
+    dm_room_ids = [room.id for room in rooms if not room.is_group]
+    group_room_ids = [room.id for room in rooms if room.is_group]
+
+    last_messages = {
+        one_chat.id: one_chat
+
+        for one_chat in Chat.objects.filter(
+            id__in = [room.last_message_id for room in rooms if room.last_message_id]
+        ).select_related("sender").prefetch_related("attachments")
+    }
+
+    # DMs Count Unread Messages By "is_read" (The Website Marks Them Too), Groups By The Member's Last Read Time
+    unread_counts = dict(
+        Chat.objects.filter(room_id__in = dm_room_ids, receiver = logged_in_user, is_read = False)
+        .values("room_id").annotate(amount = Count("id")).values_list("room_id", "amount")
+    )
+
+    unread_counts.update(dict(
+        Chat.objects.filter(
+            room_id__in = group_room_ids,
+            room__members__user = logged_in_user,
+            created_at__gt = F("room__members__last_read_at")
+        ).exclude(
+            sender = logged_in_user
+        ).values("room_id").annotate(amount = Count("id")).values_list("room_id", "amount")
+    ))
+
+    # The Other Person Of Each DM
+    dm_partners = {
+        member.room_id: member.user
+
+        for member in ChatRoomMember.objects.filter(room_id__in = dm_room_ids).exclude(user = logged_in_user).select_related("user__subscription")
+    }
+
+    rooms_data = []
+
+    for room in rooms:
+        partner = dm_partners.get(room.id)
+
+        # A DM Whose Other Person Was Deleted Has Nothing To Open
+        if not room.is_group and not partner:
+            continue
+
+        last_message = last_messages.get(room.last_message_id)
+        subscription = getattr(partner, "subscription", None) if partner else None
+
+        rooms_data.append({
+            "room_id": room.id,
+            "is_group": room.is_group,
+            "name": room.name,
+            "avatar": room.avatar.url if room.avatar else None,
+            "members_count": room.members_count,
+            "unread_count": unread_counts.get(room.id, 0),
+            "updated_at": (last_message.created_at if last_message else room.created_at).isoformat(),
+
+            "user": {
+                "id": partner.id,
+                "username": partner.username,
+                "first_name": partner.first_name,
+                "last_name": partner.last_name,
+                "profile_picture_name": partner.profile_picture_name,
+                "subscription": {"is_active": subscription.is_active} if subscription else None
+            } if partner else None,
+
+            "last_message": {
+                "id": last_message.id,
+                "message_type": last_message.message_type,
+                "content": last_message.content,
+                "has_attachments": len(last_message.attachments.all()) > 0,
+                "is_sender": last_message.sender_id == logged_in_user.id,
+                "sender": {"id": last_message.sender.id, "username": last_message.sender.username} if last_message.sender else None,
+                "created_at": last_message.created_at.isoformat()
+            } if last_message else None
+        })
+
+    rooms_data.sort(key = lambda room_data: room_data["updated_at"], reverse = True)
+    return rooms_data
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def get_chat_room(request, room_id):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+
+        chat_room = ChatRoom.objects.filter(id = room_id, members__user = logged_in_user).first() # Only Members Can Open The Room
+
+        if not chat_room:
+            return Response({
+                "success": False,
+                "message": str(_("Konverzácia sa nenašla."))
+            }, status = 404)
+
+        page_chats = get_chat_messages_page(chat_messages_queryset(Q(room = chat_room), logged_in_user), logged_in_user, request.GET.get("page", 1))
+
+        if page_chats is None:
+            return Response({
+                "success": False,
+                "has_next": False,
+                "message": str(_("Pri hľadaní správ došlo k chybe."))
+            }, status = 404)
+
+        return Response({
+            "success": True,
+            "has_next": page_chats.has_next(),
+            "room": serialize_room(chat_room, logged_in_user),
+            "chats": [serialize_chat_message(one_chat) for one_chat in page_chats],
+            "message": str(_("Konverzácia sa našla."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while loading the chat room.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri načítaní konverzácie došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+@ratelimit(key = "user", rate = "10/m", method = "POST", block = False)
+def create_group_chat(request):
+    try:
+        if getattr(request, "limited", False):
+            return Response({
+                "success": False,
+                "message": str(_("Príliš veľa pokusov!\nSkúste to opäť za minútu."))
+            }, status = 429)
+
+        try:
+            chat_room, system_message = create_group_chat_room(request.user, request.data.get("name"), request.data.get("member_ids"))
+
+        except GroupChatError as error:
+            return Response({
+                "success": False,
+                "message": str(error)
+            }, status = 400)
+
+        return Response({
+            "success": True,
+            "room": serialize_room(chat_room, request.user),
+            "system_message": serialize_chat_message(chat_messages_queryset(Q(id = system_message.id), request.user).get()),
+            "message": str(_("Skupina bola vytvorená."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while creating the group chat.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri vytváraní skupiny došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+@ratelimit(key = "user", rate = "20/m", method = "POST", block = False)
+def add_chat_room_members(request):
+    try:
+        if getattr(request, "limited", False):
+            return Response({
+                "success": False,
+                "message": str(_("Príliš veľa pokusov!\nSkúste to opäť za minútu."))
+            }, status = 429)
+
+        try:
+            room_id = int(request.data.get("room_id"))
+
+        except (TypeError, ValueError):
+            room_id = None
+
+        chat_room = ChatRoom.objects.filter(id = room_id, members__user = request.user).first() if room_id else None # Only Members Can Add People
+
+        if not chat_room:
+            return Response({
+                "success": False,
+                "message": str(_("Konverzácia sa nenašla."))
+            }, status = 404)
+
+        try:
+            added_users, system_message = add_group_members(request.user, chat_room, request.data.get("user_ids"))
+
+        except GroupChatError as error:
+            return Response({
+                "success": False,
+                "message": str(error)
+            }, status = 400)
+
+        broadcast_system_message(chat_room, system_message) # Members With The Chat Open See It Right Away
+
+        return Response({
+            "success": True,
+            "room": serialize_room(chat_room, request.user),
+            "added_user_ids": [user.id for user in added_users],
+            "system_message": serialize_chat_message(chat_messages_queryset(Q(id = system_message.id), request.user).get()),
+            "message": str(_("Členovia boli pridaní."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while adding chat room members.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri pridávaní členov došlo k chybe."))
+        }, status = 500)
+
+# Function For Get The Group The Logged In User Belongs To From The Request (None When Missing Or Not A Member)
+def get_member_room_from_request(request):
+    try:
+        room_id = int(request.data.get("room_id"))
+
+    except (TypeError, ValueError):
+        return None
+
+    return ChatRoom.objects.filter(id = room_id, members__user = request.user).first()
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+@ratelimit(key = "user", rate = "20/m", method = "POST", block = False)
+def remove_chat_room_member(request):
+    try:
+        if getattr(request, "limited", False):
+            return Response({
+                "success": False,
+                "message": str(_("Príliš veľa pokusov!\nSkúste to opäť za minútu."))
+            }, status = 429)
+
+        chat_room = get_member_room_from_request(request)
+
+        if not chat_room:
+            return Response({
+                "success": False,
+                "message": str(_("Konverzácia sa nenašla."))
+            }, status = 404)
+
+        try:
+            removed_user, system_message = remove_group_member(request.user, chat_room, request.data.get("user_id"))
+
+        except GroupChatError as error:
+            return Response({
+                "success": False,
+                "message": str(error)
+            }, status = 403 if isinstance(error, GroupAdminRequiredError) else 400)
+
+        broadcast_system_message(chat_room, system_message) # Members See It Right Away, The Removed Person's Socket Closes
+
+        return Response({
+            "success": True,
+            "room": serialize_room(chat_room, request.user),
+            "removed_user_id": removed_user.id,
+            "system_message": serialize_chat_message(chat_messages_queryset(Q(id = system_message.id), request.user).get()),
+            "message": str(_("Používateľ bol odstránený zo skupiny."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while removing a chat room member.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri odstraňovaní člena došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser])
+@ratelimit(key = "user", rate = "10/m", method = "POST", block = False)
+def change_chat_room_avatar(request):
+    try:
+        if getattr(request, "limited", False):
+            return Response({
+                "success": False,
+                "message": str(_("Príliš veľa pokusov!\nSkúste to opäť za minútu."))
+            }, status = 429)
+
+        chat_room = get_member_room_from_request(request)
+
+        if not chat_room:
+            return Response({
+                "success": False,
+                "message": str(_("Konverzácia sa nenašla."))
+            }, status = 404)
+
+        avatar = request.FILES.get("avatar") # Gets The New Photo (Missing = Remove The Photo)
+
+        if not avatar and not parse_bool(request.data.get("remove")):
+            return Response({
+                "success": False,
+                "message": str(_("Nebol vybraný žiaden súbor."))
+            }, status = 400)
+
+        try:
+            system_message = change_group_avatar(request.user, chat_room, avatar)
+
+        except GroupChatError as error:
+            return Response({
+                "success": False,
+                "message": str(error)
+            }, status = 403 if isinstance(error, GroupAdminRequiredError) else 400)
+
+        except ValidationError:
+            return Response({
+                "success": False,
+                "message": str(_("Súbor nie je podporovaný obrázok."))
+            }, status = 400)
+
+        broadcast_system_message(chat_room, system_message)
+
+        return Response({
+            "success": True,
+            "room": serialize_room(chat_room, request.user),
+            "system_message": serialize_chat_message(chat_messages_queryset(Q(id = system_message.id), request.user).get()),
+            "message": str(_("Fotka skupiny bola zmenená."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while changing the chat room avatar.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri zmene fotky skupiny došlo k chybe."))
+        }, status = 500)
+
 @api_view(["GET"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated])
@@ -5045,8 +5550,9 @@ def get_chats(request):
         return Response({
             "success": True, 
             "message": str(_("Správy boli nájdené.")),
-            "unread_chats": unread_chats_data,
-            "read_chats": read_chats_data,
+            "unread_chats": unread_chats_data, # Older App Versions
+            "read_chats": read_chats_data, # Older App Versions
+            "rooms": build_chat_rooms_list(logged_in_user), # DMs And Group Chats, Newest Activity First
         }, status = 200)
 
     except Exception as error:
@@ -5113,32 +5619,14 @@ def get_chat(request, username):
                 "has_follow": receiver.has_follow
             }
 
-            # Gets Sender's And Receiver's Chats
-            chats = Chat.objects.filter(
-                Q(sender = logged_in_user, receiver = receiver) |
-                Q(sender = receiver, receiver = logged_in_user) # Only Messages Sent To The Logged In User (Not The Receiver's Messages To Other People)
-            ).select_related(
-                "sender__subscription",
-                "post",
-                "article"
-            ).prefetch_related(
-                "attachments",
-                "voice_message"
-            ).annotate(
-                # Creates The Is Sender Column (True If The Logged In User Is The Sender)
-                is_sender = Case(
-                    When(sender = logged_in_user, then = True),
-                    default = False,
-                    output_field = BooleanField()
-                ),
+            chat_room = get_or_create_dm_room(logged_in_user, receiver) if receiver.id != logged_in_user.id else None # Every Conversation Is A Room (Older Messages Move Into It)
 
-                post_comments_amount = Count("post__comments", filter = ~Q(post__comments__status = "hidden"), distinct = True),
-                
-                average_rating = Avg("article__articlerating__rating")
-            ).prefetch_related(
-                "message_reactions__user"
-            ).order_by(
-                "-created_at"
+            # Gets The Room's Messages (Plus DM Messages Without A Room, Only Between These Two Users)
+            chats = chat_messages_queryset(
+                (Q(room = chat_room) if chat_room else Q(pk__in = [])) |
+                Q(room__isnull = True, sender = logged_in_user, receiver = receiver) |
+                Q(room__isnull = True, sender = receiver, receiver = logged_in_user),
+                logged_in_user
             )
 
             paginator = Paginator(chats, 10) if logged_in_user and logged_in_user.data_saving_mode else Paginator(chats, 20) # Divides The Chats By Maximum 20 Per Page (10 When The Logged In User Has Data Saving Mode Enabled)
@@ -5155,120 +5643,13 @@ def get_chat(request, username):
                     "message": str(_("Pri hľadaní správ došlo k chybe."))
                 }, status = 404)
 
-            # Creates Valid Format Of Chats For JSON Response
-            chats_data = [
-                {
-                    "id": one_chat.id, 
-
-                    "sender": {
-                        "id": one_chat.sender.id,
-                        "profile_picture_name": one_chat.sender.profile_picture_name,
-
-                        "subscription": {
-                            "is_active": one_chat.sender.subscription.is_active
-                        } if hasattr(one_chat.sender, "subscription") else None
-                    },
-
-                    "content": one_chat.content, 
-
-                    "attachments": [
-                        {
-                            "attachment_url": one_attachment.file.url,
-                            "attachment_thumbnail": one_attachment.thumbnail.url if one_attachment.thumbnail else None,
-                            "attachment_type": one_attachment.type,
-                            "original_filename": one_attachment.original_filename,
-                            "original_size": one_attachment.original_size,
-                            "compressed_size": one_attachment.compressed_size
-                        }
-
-                        for one_attachment in one_chat.attachments.all()
-                    ],
-
-                    "is_read": one_chat.is_read, 
-                    "is_edited": one_chat.is_edited, 
-                    "formatted_time": one_chat.formatted_time, 
-                    "is_sender": one_chat.is_sender,
-
-                    "message_reactions": [
-                        {
-                            "user": {
-                                "username": one_message_reaction.user.username
-                            },
-                            
-                            "emoji": one_message_reaction.emoji
-                        }
-
-                        for one_message_reaction in one_chat.message_reactions.all()
-                    ],
-
-                    "is_older_than_15_minutes": one_chat.is_older_than_15_minutes,
-                    "is_older_than_1_day": one_chat.is_older_than_1_day,
-
-                    "post": {
-                        "id": one_chat.post.public_id,
-                        
-                        "user": {
-                            "id": one_chat.post.user.id,
-                            "username": one_chat.post.user.username,
-                            "profile_picture_name": one_chat.post.user.profile_picture_name,
-
-                            "subscription": {
-                                "is_active": one_chat.post.user.subscription.is_active
-                            } if hasattr(one_chat.post.user, "subscription") and one_chat.post.user.subscription else None,
-                        },
-
-                        "description": one_chat.post.description if one_chat.post.description else None,
-                        "public_visibility": one_chat.post.public_visibility,
-                        "allow_comments": one_chat.post.allow_comments,
-                        "hide_likes": one_chat.post.hide_likes,
-                        "likes": one_chat.post.likes, # The Post Keeps Its Like Count In The "likes" Field
-                        "comments": getattr(one_chat, "post_comments_amount", 0),
-                        "created_at": one_chat.post.created_at.isoformat(),
-
-                        "media": next(
-                            (
-                                {
-                                    "id": first_post_media.id,
-                                    "file": first_post_media.file.name if first_post_media.file else None,
-                                    "thumbnail": first_post_media.thumbnail.name if first_post_media.thumbnail else None,
-                                    "is_video": first_post_media.is_video
-                                }
-                                
-                                for first_post_media in list(one_chat.post.media.all())[:1]
-                            ),
-
-                            None
-                        )
-                    } if one_chat.post else None,
-                    
-                    "voice_message": {
-                        "id": voice_message.id,
-                        "file": voice_message.file.name if voice_message.file else None,
-                        "duration": voice_message.duration,
-                        "waveform": voice_message.waveform or []
-                    } if (voice_message := next(iter(one_chat.voice_message.all()), None)) and voice_message.file else None,
-                    
-                    "article": {
-                        "id": one_chat.article.id, 
-                        "title": one_chat.article.title, 
-                        "description": one_chat.article.description,
-                        "image_name": one_chat.article.image_name, 
-                        "image_version": article_image_version(one_chat.article.image_name),
-                        "html_filename": one_chat.article.html_filename,
-                        "link": one_chat.article.link,
-                        "categories": one_chat.article.categories,
-                        "visitors": one_chat.article.visitors,
-                        "creation_time": one_chat.article.creation_time,
-                        "average_rating": one_chat.average_rating
-                    } if one_chat.article else None
-                }
-
-                for one_chat in page_chats
-            ]
+            chats_data = [serialize_chat_message(one_chat) for one_chat in page_chats] # Creates Valid Format Of Chats For JSON Response
 
             return Response({
                 "success": True, 
                 "has_next": page_chats.has_next(), 
+                "room_id": chat_room.id if chat_room else None,
+                "is_group": False,
                 "receiver": receiver_data,
                 "chats": chats_data,
                 "message": str(_("Užívateľ sa našiel."))

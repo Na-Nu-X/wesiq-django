@@ -77,6 +77,11 @@ urlpatterns = [
 
     path("get-chats/", views.get_chats, name = "get_chats_url"),
     path("get-chat/<str:username>/", views.get_chat, name = "get_chat_url"),
+    path("get-chat-room/<int:room_id>/", views.get_chat_room, name = "get_chat_room_url"),
+    path("create-group-chat/", views.create_group_chat, name = "create_group_chat_url"),
+    path("add-chat-room-members/", views.add_chat_room_members, name = "add_chat_room_members_url"),
+    path("remove-chat-room-member/", views.remove_chat_room_member, name = "remove_chat_room_member_url"),
+    path("change-chat-room-avatar/", views.change_chat_room_avatar, name = "change_chat_room_avatar_url"),
     path("toggle-mute-user/", views.toggle_mute_user, name = "toggle_mute_user_url"),
     path("get-chat-settings/", views.get_chat_settings, name = "get_chat_settings_url"),
     path("change-chat-background-image/", views.change_chat_background_image, name = "change_chat_background_image_url"),
