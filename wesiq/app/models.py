@@ -244,6 +244,14 @@ class Users(AbstractBaseUser, PermissionsMixin):
         blank = True
     )
 
+    saved_official_training_plans = models.ManyToManyField(
+        "OfficialTrainingPlan", 
+        verbose_name = _("Saved Official Training Plans"), 
+        help_text = _("User's saved official training plans."), 
+        related_name = "saved_official_training_plans", 
+        blank = True
+    )
+
     private_account = models.BooleanField(
         verbose_name = _("Private Account"), 
         help_text = _("Stores the information if the user's account is private."), 
@@ -2764,6 +2772,122 @@ class VoiceMessage(models.Model):
     def __str__(self):
         return f"Voice message from {self.sent_by.first_name} {self.sent_by.last_name}"
 
+class ChatPoll(models.Model):
+    chat = models.OneToOneField(
+        Chat,
+        verbose_name = _("Chat"),
+        help_text = _("The chat message representing this poll."),
+        on_delete = models.CASCADE,
+        related_name = "poll",
+        null = False
+    )
+
+    question = models.CharField(
+        verbose_name = _("Question"),
+        help_text = _("Poll question text."),
+        max_length = 255,
+        null = False,
+        blank = False
+    )
+
+    allow_multiple = models.BooleanField(
+        verbose_name = _("Allow Multiple"),
+        help_text = _("Stores whether members can vote for multiple options."),
+        default = False,
+        null = False
+    )
+
+    is_closed = models.BooleanField(
+        verbose_name = _("Is Closed"),
+        help_text = _("Stores whether voting in this poll is closed."),
+        default = False,
+        null = False
+    )
+
+    created_at = models.DateTimeField(
+        verbose_name = _("Created At"),
+        help_text = _("Time the poll was created."),
+        auto_now_add = True,
+        null = False
+    )
+
+    class Meta:
+        db_table = "app_chatpoll"
+        verbose_name = "Chat Poll"
+        verbose_name_plural = "Chat Polls"
+
+    def __str__(self):
+        return f"Chat poll from {self.chat.sender.first_name} {self.chat.sender.last_name}"
+
+class ChatPollOption(models.Model):
+    poll = models.ForeignKey(
+        ChatPoll,
+        verbose_name = _("Poll"),
+        help_text = _("The poll to which this option belongs."),
+        on_delete = models.CASCADE,
+        related_name = "options",
+        null = False
+    )
+
+    text = models.CharField(
+        verbose_name = _("Option Text"),
+        help_text = _("Answer option text."),
+        max_length = 100,
+        null = False,
+        blank = False
+    )
+
+    order = models.PositiveSmallIntegerField(
+        verbose_name = _("Order"),
+        help_text = _("Display order of the option."),
+        default = 0,
+        null = False
+    )
+
+    class Meta:
+        db_table = "app_chatpolloption"
+        ordering = ["order", "id"]
+        verbose_name = "Chat Poll Option"
+        verbose_name_plural = "Chat Poll Options"
+
+    def __str__(self):
+        return f"Chat poll option"
+
+class ChatPollVote(models.Model):
+    option = models.ForeignKey(
+        ChatPollOption,
+        verbose_name = _("Option"),
+        help_text = _("The selected poll option."),
+        on_delete = models.CASCADE,
+        related_name = "votes",
+        null = False
+    )
+
+    user = models.ForeignKey(
+        Users,
+        verbose_name = _("User"),
+        help_text = _("The user who cast the vote."),
+        on_delete = models.CASCADE,
+        related_name = "poll_votes",
+        null = False
+    )
+
+    created_at = models.DateTimeField(
+        verbose_name = _("Created At"),
+        help_text = _("Time the vote was recorded."),
+        auto_now_add = True,
+        null = False
+    )
+
+    class Meta:
+        db_table = "app_chatpollvote"
+        unique_together = ("option", "user")
+        verbose_name = "Chat Poll Vote"
+        verbose_name_plural = "Chat Poll Votes"
+
+    def __str__(self):
+        return f"Chat poll vote from {self.user.first_name} {self.user.last_name}"
+
 class MutedUser(models.Model):
     user = models.ForeignKey(
         Users, 
@@ -2944,3 +3068,327 @@ class ContactMessage(models.Model):
 
     def __str__(self):
         return f"Message from {self.first_name} {self.last_name}"
+
+def getRecordedActivityUploadPath(instance, filename):
+    if not hasattr(instance, "_random_uuid"):
+        instance._random_uuid = secrets.token_hex(nbytes = 10)
+
+    IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic"] # Sets List of Supported Image Extensions
+    VIDEO_EXTENSIONS = [".mp4", ".mov", ".avi", ".mkv", ".webm"] # Sets List of Supported Video Extensions
+
+    extension = Path(filename).suffix.lower() # Gets The File Extension
+
+    # Sets The Filename Prefix
+    if filename.startswith("THUMB-"):
+        prefix = "THUMB"
+
+    elif extension in VIDEO_EXTENSIONS:
+        prefix = "VID"
+
+    elif extension in IMAGE_EXTENSIONS:
+        prefix = "IMG"
+
+    else:
+        prefix = "FILE"
+
+    new_filename = f"{prefix}-{instance._random_uuid}{extension}" # Creates The New Filename
+    return f"recorded_activities/{instance.activity.user_id}/{new_filename}" # Returns The Full Path
+
+class RecordedActivity(models.Model):
+    public_id = models.CharField(
+        verbose_name = _("Public ID"),
+        help_text = _("Public ID of the activity."),
+        max_length = 15,
+        unique = True,
+        editable = False,
+        db_index = True
+    )
+
+    user = models.ForeignKey(
+        Users,
+        verbose_name = _("User"),
+        help_text = _("The user who uploaded the activity."),
+        on_delete = models.CASCADE,
+        related_name = "recorded_activities",
+        null = False,
+    )
+
+    activity = models.OneToOneField(
+        Activity,
+        verbose_name = _("Activity"),
+        help_text = _("The recorded workout that was shared (Old workouts are deleted, so its data is copied below)."),
+        on_delete = models.SET_NULL,
+        related_name = "recorded_activity",
+        null = True,
+        blank = True
+    )
+
+    elapsed_time = models.PositiveIntegerField(
+        verbose_name = _("Elapsed Time (Seconds)"),
+        help_text = _("Duration of the shared workout in seconds."),
+        default = 0,
+        null = False
+    )
+
+    gained_xp = models.PositiveIntegerField(
+        verbose_name = _("Gained XP"),
+        help_text = _("Amount of XP received for the shared workout."),
+        default = 0,
+        null = False
+    )
+
+    type = models.CharField(
+        verbose_name = _("Type"),
+        help_text = _("Training plan title of the shared workout."),
+        max_length = 50,
+        null = True,
+        blank = True
+    )
+
+    training_plan_summary = models.JSONField(
+        verbose_name = _("Training Plan Summary"),
+        help_text = _("Exercises of the shared workout (Elapsed time and XP per exercise)."),
+        default = list,
+        null = True,
+        blank = True
+    )
+
+    description = models.TextField(
+        verbose_name = _("Description"), 
+        help_text = _("Description of the post."),
+        max_length = 500, 
+        null = True, 
+        blank = True
+    )
+
+    location = models.CharField(
+        verbose_name = _("Location"), 
+        help_text = _("Location added to the post."),
+        max_length = 255, 
+        null = True, 
+        blank = True
+    )
+
+    coordinates = models.PointField(
+        verbose_name = _("Coordinates"), 
+        help_text = _("The exact coordinates of the location added to the post in WGS84 (Standardized, Geocentric Coordinate System Used Globally For Mapping, Navigation And GPS) format."),
+        null = True, 
+        blank = True, 
+        srid = 4326
+    )
+
+    allow_comments = models.BooleanField(
+        verbose_name = _("Allow Comments"), 
+        help_text = _("Stores the information if the comments are allowed for the post."),
+        default = True, 
+        null = False
+    )
+
+    likes = models.PositiveIntegerField(
+        verbose_name = _("Likes"), 
+        help_text = _("Total amount of obtained likes."),
+        default = 0, 
+        null = False
+    )
+
+    likes_from_users = models.ManyToManyField(
+        Users, 
+        verbose_name = _("Likes From Users"), 
+        help_text = _("Users who liked the post."), 
+        related_name = "liked_activities", 
+        blank = True
+    )
+
+    created_at = models.DateTimeField(
+        verbose_name = _("Created At"), 
+        help_text = _("Time of creation of the post."), 
+        auto_now_add = True, 
+        null = False
+    )
+
+    def save(self, *args, **kwargs):
+        if not self.public_id:
+            self.public_id = secrets.token_urlsafe(7) # Generates Random Characters For Public ID
+
+        super().save(*args, **kwargs)
+
+    class Meta:
+        verbose_name = _("Aktivita")
+        verbose_name_plural = _("Aktivity")
+
+    def __str__(self):
+        return _("Aktivita užívateľa %(first_name)s %(last_name)s.") % {"first_name": self.user.first_name, "last_name": self.user.last_name}
+
+class RecordedActivityMedia(models.Model):
+    activity = models.ForeignKey(
+        RecordedActivity,
+        verbose_name = _("Activity"),
+        help_text = _("The activity to which the given medium belongs."),
+        on_delete = models.CASCADE,
+        related_name = "media",
+        null = False,
+    )
+
+    file = models.FileField(
+        upload_to = getRecordedActivityUploadPath,
+        verbose_name = _("File"),
+        help_text = _("Path to the file."),
+    )
+
+    thumbnail = models.ImageField(
+        upload_to = getRecordedActivityUploadPath,
+        verbose_name = _("Thumbnail"),
+        help_text = _("Path to the video thumbnail."),
+        null = True,
+        blank = True,
+    )
+
+    is_video = models.BooleanField(
+        verbose_name = _("Is Video"),
+        help_text = _("Stores the information if the uploaded file is a video."),
+        default = False,
+        null = False
+    )
+
+    is_muted = models.BooleanField(
+        verbose_name = _("Is Muted Video"),
+        help_text = _("Stores the information if the uploaded video is muted."),
+        default = False,
+        null = False
+    )
+
+    is_processed = models.BooleanField(
+        verbose_name = _("Is Processed"),
+        help_text = _("Stores the information if the uploaded file is already processed."),
+        default = False,
+        null = False
+    )
+
+    celery_task_id = models.CharField(
+        verbose_name = _("Celery Task ID"),
+        help_text = _("ID of the compression task (Revoked when the activity is deleted during processing)."),
+        max_length = 255,
+        null = True,
+        blank = True
+    )
+
+    original_filename = models.CharField(
+        verbose_name = _("Original Filename"),
+        help_text = _("Original filename of the uploaded file."),
+        max_length = 255,
+        null = True,
+        blank = True
+    )
+
+    original_size = models.BigIntegerField(
+        verbose_name = _("Original Size"),
+        help_text = _("Original size of the uploaded file."),
+        null = True,
+        blank = True
+    )
+
+    compressed_size = models.BigIntegerField(
+        verbose_name = _("Compressed Size"),
+        help_text = _("Compressed size of the uploaded file."),
+        null = True,
+        blank = True
+    )
+
+    order = models.PositiveIntegerField(
+        verbose_name = _("Order"),
+        help_text = _("Order of the uploaded file in the activity."),
+        default = 0,
+        null = False
+    )
+
+    class Meta:
+        verbose_name = _("Médium aktivity")
+        verbose_name_plural = _("Média aktivít")
+
+    def __str__(self):
+        return _("Médium aktivity od %(first_name)s %(last_name)s.") % {"first_name": self.activity.user.first_name, "last_name": self.activity.user.last_name}
+
+class RecordedActivityForum(models.Model):
+    activity = models.ForeignKey(
+        RecordedActivity,
+        verbose_name = _("Activity"),
+        help_text = _("The activity to which the comment belongs."), 
+        on_delete = models.CASCADE,
+        related_name = "comments",
+        null = False,
+    )
+
+    user = models.ForeignKey(
+        Users, 
+        verbose_name = _("User"), 
+        help_text = _("The user who added the comment."), 
+        on_delete = models.CASCADE, 
+        related_name = "activity_comments",
+        null = True,
+    )
+
+    comment = models.TextField(
+        verbose_name = _("Comment"), 
+        help_text = _("Comment content."), 
+        max_length = 100, 
+        null = False
+    )
+
+    likes = models.PositiveIntegerField(
+        verbose_name = _("Likes"), 
+        help_text = _("Amount of obtained likes on the comment."), 
+        default = 0, 
+        null = False
+    )
+
+    likes_from_users = models.ManyToManyField(
+        Users, 
+        verbose_name = _("Likes From Users"), 
+        help_text = _("Users who liked the comment."), 
+        related_name = "liked_activity_comments", 
+        blank = True
+    )
+
+    creation_time = models.DateTimeField(
+        verbose_name = _("Creation Time"), 
+        help_text = _("Time the comment was added."), 
+        auto_now_add = True, 
+        null = False
+    )
+
+    parent = models.ForeignKey(
+        "self",
+        verbose_name = _("Parent"),
+        help_text = _("Link to the parent comment in the case of a reply."), 
+        null = True,
+        blank = True,
+        on_delete = models.CASCADE,
+        related_name = "replies",
+    )
+
+    level = models.PositiveIntegerField(
+        verbose_name = _("Level"), 
+        help_text = _("Comment nesting level (1 is a main comment; deeper levels are replies)"), 
+        default = 1
+    )
+
+    def save(self, *args, **kwargs):
+        if self.parent:
+            calculated_level = self.parent.level + 1
+            
+            if calculated_level > 5:
+                raise ValidationError(_("Maximum level of nested comments has been reached."))
+            
+            self.level = calculated_level
+            
+        else:
+            self.level = 1
+            
+        super().save(*args, **kwargs)
+
+    class Meta:
+        verbose_name = _("Komentár aktivity")
+        verbose_name_plural = _("Komentáre aktivity")
+
+    def __str__(self):
+        return _("Užívateľ %(first_name)s %(last_name)s pridal komentár k aktivite od %(activity_user_first_name)s %(activity_user_last_name)s.") % {"first_name": self.user.first_name, "last_name": self.user.last_name, "activity_user_first_name": self.activity.user.first_name, "activity_user_last_name": self.activity.user.last_name}

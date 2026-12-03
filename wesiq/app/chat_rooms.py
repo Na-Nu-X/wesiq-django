@@ -20,13 +20,18 @@ from django.utils.translation import gettext as _
 
 from PIL import Image, ImageOps
 
-from .models import Chat, ChatRoom, ChatRoomMember, FollowRelation, Users
+from .models import Chat, ChatPoll, ChatPollOption, ChatPollVote, ChatRoom, ChatRoomMember, FollowRelation, Users
 from .security import validate_uploaded_image
 
 MAX_GROUP_NAME_LENGTH = ChatRoom._meta.get_field("name").max_length # 100
 MAX_GROUP_MEMBERS = 50 # Including The Creator
 MAX_GROUP_AVATAR_SIZE = 10 * 1000 * 1000 # Upload Limit (The Stored Photo Is Resized)
 GROUP_AVATAR_DIMENSION = 512 # The Stored Photo Fits Into 512 x 512
+
+MAX_POLL_QUESTION_LENGTH = ChatPoll._meta.get_field("question").max_length # 255
+MAX_POLL_OPTION_LENGTH = ChatPollOption._meta.get_field("text").max_length # 100
+MIN_POLL_OPTIONS = 2
+MAX_POLL_OPTIONS = 8
 
 class GroupChatError(ValueError):
     pass
@@ -364,3 +369,112 @@ def serialize_reply_preview(reply_on):
             "username": reply_on.sender.username
         } if reply_on.sender else None
     }
+
+# ---------- Polls (Group Chats Only) ----------
+
+# Function For Clean The Poll From The Request (Returns None When Anything Is Invalid)
+def clean_poll_input(raw_question, raw_options, raw_allow_multiple):
+    if not isinstance(raw_question, str) or not isinstance(raw_options, list) or not isinstance(raw_allow_multiple, bool):
+        return None
+
+    question = raw_question.strip()
+
+    if not question or len(question) > MAX_POLL_QUESTION_LENGTH:
+        return None
+
+    if not MIN_POLL_OPTIONS <= len(raw_options) <= MAX_POLL_OPTIONS:
+        return None
+
+    options = []
+
+    for raw_option in raw_options:
+        if not isinstance(raw_option, str):
+            return None
+
+        option = raw_option.strip()
+
+        if not option or len(option) > MAX_POLL_OPTION_LENGTH:
+            return None
+
+        options.append(option)
+
+    # Two Identical Answers Would Split The Votes
+    if len({option.casefold() for option in options}) != len(options):
+        return None
+
+    return question, options, raw_allow_multiple
+
+# Function For Save The Poll And Its Options For An Already Created Poll Message
+def create_poll_for_chat(chat, question, options, allow_multiple):
+    poll = ChatPoll.objects.create(chat = chat, question = question, allow_multiple = allow_multiple)
+    ChatPollOption.objects.bulk_create([ChatPollOption(poll = poll, text = text, order = index) for index, text in enumerate(options)])
+    return poll
+
+# Function For Get A Poll With Everything serialize_poll Reads
+def get_poll_with_votes(poll_id):
+    return ChatPoll.objects.prefetch_related("options__votes").get(id = poll_id)
+
+# Function For Vote For An Option, Or Take The Vote Back When The User Already Voted For It (Returns False When The Poll Is Closed Or The Option Isn't In It)
+def toggle_poll_vote(poll, option_id, user):
+    with transaction.atomic():
+        poll = ChatPoll.objects.select_for_update().get(id = poll.id) # Two Taps At Once Can't Leave Two Votes In A Single-Choice Poll
+
+        if poll.is_closed:
+            return False
+
+        option = ChatPollOption.objects.filter(id = option_id, poll = poll).first()
+
+        if option is None:
+            return False
+
+        deleted, _deleted_per_model = ChatPollVote.objects.filter(option = option, user = user).delete()
+
+        if deleted:
+            return True
+
+        if not poll.allow_multiple:
+            ChatPollVote.objects.filter(option__poll = poll, user = user).delete() # A Single-Choice Vote Moves To The New Option
+
+        ChatPollVote.objects.create(option = option, user = user)
+
+    return True
+
+# Function For The Data Of A Poll (Same Shape In The WebSocket And The Native API; Needs options__votes Prefetched)
+def serialize_poll(poll):
+    options = list(poll.options.all())
+    voter_ids_per_option = [[vote.user_id for vote in option.votes.all()] for option in options]
+
+    return {
+        "id": poll.id,
+        "question": poll.question,
+        "allow_multiple": poll.allow_multiple,
+        "is_closed": poll.is_closed,
+        "total_voters": len({user_id for voter_ids in voter_ids_per_option for user_id in voter_ids}), # People, Not Votes (A Multiple-Choice Voter Counts Once)
+
+        "options": [
+            {
+                "id": option.id,
+                "text": option.text,
+                "votes_count": len(voter_ids),
+                "voter_ids": voter_ids
+            }
+
+            for option, voter_ids in zip(options, voter_ids_per_option)
+        ]
+    }
+
+# Function For Get The Poll Of A Poll Message (None For Other Messages Or A Poll Without Its Data)
+def get_chat_poll(chat):
+    if chat.message_type != "poll":
+        return None
+
+    return getattr(chat, "poll", None) # The Reverse One-To-One Raises (An AttributeError Subclass) When It's Missing
+
+# Function For The Chat List Preview Of A Poll Message
+def poll_preview_text(chat):
+    poll = get_chat_poll(chat)
+
+    if poll is None or chat.sender is None:
+        return chat.content
+
+    return f"{chat.sender.username}: 📊 {poll.question}"

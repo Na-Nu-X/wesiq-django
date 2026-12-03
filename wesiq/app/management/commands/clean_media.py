@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
-from app.models import ChatAttachment, ChatSettings, PostMedia, Users, VoiceMessage
+from app.models import ChatAttachment, ChatSettings, PostMedia, RecordedActivityMedia, Users, VoiceMessage
 
 class Command(BaseCommand):
     help = "Deletes files in MEDIA_ROOT that no database row references (dry run unless --execute is passed)."
@@ -185,6 +185,10 @@ class Command(BaseCommand):
         for row in ChatAttachment.objects.values_list("file", "thumbnail"):
             for field, value in zip(("file", "thumbnail"), row):
                 keep(f"ChatAttachment.{field}", value)
+
+        for row in RecordedActivityMedia.objects.values_list("file", "thumbnail"):
+            for field, value in zip(("file", "thumbnail"), row):
+                keep(f"RecordedActivityMedia.{field}", value)
 
         for value in ChatSettings.objects.values_list("background_image", flat = True):
             keep("ChatSettings.background_image", value)

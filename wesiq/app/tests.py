@@ -684,6 +684,28 @@ class ChatRoomApiTests(SecurityTestCase):
         self.assertEqual(rooms[1]["user"]["username"], "boris")
         self.assertEqual(rooms[1]["unread_count"], 1)
 
+    def test_poll_is_in_history_and_in_the_chat_list_preview(self):
+        from app.models import Chat, ChatPollVote
+        from app.chat_rooms import create_poll_for_chat
+
+        room_id = self.create_group().data["room"]["id"]
+        Chat.objects.create(room_id = room_id, sender = self.owner, content = "Ahojte!")
+        poll_chat = Chat.objects.create(room_id = room_id, sender = self.anna, message_type = "poll", content = "Kedy behá?")
+        poll = create_poll_for_chat(poll_chat, "Kedy behá?", ["Ráno", "Večer"], False)
+        ChatPollVote.objects.create(option = poll.options.get(text = "Večer"), user = self.owner)
+
+        chats = self.api.get(f"/native-api/get-chat-room/{room_id}/").data["chats"]
+
+        self.assertEqual(chats[0]["message_type"], "poll")
+        self.assertEqual(chats[0]["poll"]["question"], "Kedy behá?")
+        self.assertEqual(chats[0]["poll"]["total_voters"], 1)
+        self.assertEqual([(option["text"], option["votes_count"], option["voter_ids"]) for option in chats[0]["poll"]["options"]], [("Ráno", 0, []), ("Večer", 1, [self.owner.id])])
+        self.assertIsNone(chats[1]["poll"]) # Other Messages Have No Poll
+
+        rooms = self.api.get("/native-api/get-chats/").data["rooms"]
+        self.assertEqual(rooms[0]["last_message"]["message_type"], "poll")
+        self.assertEqual(rooms[0]["last_message"]["content"], "anna: 📊 Kedy behá?")
+
     def test_get_chat_by_username_moves_old_messages_into_the_room(self):
         from app.models import Chat
 
@@ -845,6 +867,169 @@ class ChatConsumerTests(TransactionTestCase):
         self.assertEqual(event["message"], "@anna pridal používateľa @boris")
         self.assertEqual(event["added_users"][0]["username"], "boris")
 
+    def test_group_poll_is_created_voted_and_broadcast(self):
+        from asgiref.sync import async_to_sync
+        from channels.testing import WebsocketCommunicator
+        from app.chat_rooms import create_group_chat
+        from app.consumers import NotificationConsumer
+        from app.models import Chat, ChatPollVote
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id, self.boris.id])
+
+        async def scenario():
+            owner_socket = self.communicator(self.owner, f"/ws/chat/room/{room.id}/")
+            anna_socket = self.communicator(self.anna, f"/ws/chat/room/{room.id}/")
+            notifications = WebsocketCommunicator(NotificationConsumer.as_asgi(), f"/ws/notifications/?token={AccessToken.for_user(self.boris)}")
+            self.assertTrue((await owner_socket.connect())[0])
+            self.assertTrue((await anna_socket.connect())[0])
+            self.assertTrue((await notifications.connect())[0])
+
+            await owner_socket.send_json_to({"action": "create_poll", "question": "  Kedy behá? ", "options": ["Ráno", " Večer "], "allow_multiple": False})
+            created = await anna_socket.receive_json_from(timeout = 5)
+            await owner_socket.receive_json_from(timeout = 5)
+            notification = await notifications.receive_json_from(timeout = 5)
+
+            morning, evening = created["poll"]["options"]
+
+            # Single Choice: The Second Vote Moves Anna's Vote, Voting Again For The Same Option Takes It Back
+            updates = []
+
+            for option in (morning, evening, evening):
+                await anna_socket.send_json_to({"action": "vote_poll", "chat_id": created["chat_id"], "option_id": option["id"]})
+                updates.append(await owner_socket.receive_json_from(timeout = 5))
+                await anna_socket.receive_json_from(timeout = 5)
+
+            await owner_socket.send_json_to({"action": "vote_poll", "chat_id": created["chat_id"], "option_id": morning["id"]})
+            owner_vote = await anna_socket.receive_json_from(timeout = 5)
+            await owner_socket.receive_json_from(timeout = 5)
+
+            await owner_socket.disconnect()
+            await anna_socket.disconnect()
+            await notifications.disconnect()
+            return created, notification, updates, owner_vote
+
+        created, notification, updates, owner_vote = async_to_sync(scenario)()
+
+        self.assertEqual(created["action"], "new")
+        self.assertEqual(created["message_type"], "poll")
+        self.assertEqual(created["poll"]["question"], "Kedy behá?")
+        self.assertEqual([option["text"] for option in created["poll"]["options"]], ["Ráno", "Večer"])
+        self.assertEqual(created["poll"]["total_voters"], 0)
+        self.assertEqual(notification["message"], "📊 Kedy behá?")
+        self.assertEqual(Chat.objects.get(id = created["chat_id"]).content, "Kedy behá?") # Reply Quotes Show The Question
+
+        first, moved, taken_back = (update["poll"]["options"] for update in updates)
+        self.assertEqual(updates[0]["action"], "poll_updated")
+        self.assertEqual(updates[0]["chat_id"], created["chat_id"])
+        self.assertEqual([option["voter_ids"] for option in first], [[self.anna.id], []])
+        self.assertEqual([option["voter_ids"] for option in moved], [[], [self.anna.id]])
+        self.assertEqual([option["votes_count"] for option in taken_back], [0, 0])
+
+        self.assertEqual(owner_vote["poll"]["total_voters"], 1)
+        self.assertEqual(ChatPollVote.objects.count(), 1)
+
+    def test_multiple_choice_poll_keeps_every_vote_and_counts_voters_once(self):
+        from asgiref.sync import async_to_sync
+        from app.chat_rooms import create_group_chat
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id])
+
+        async def scenario():
+            socket = self.communicator(self.owner, f"/ws/chat/room/{room.id}/")
+            self.assertTrue((await socket.connect())[0])
+
+            await socket.send_json_to({"action": "create_poll", "question": "Čo trénujeme?", "options": ["Nohy", "Chrbát", "Ruky"], "allow_multiple": True})
+            created = await socket.receive_json_from(timeout = 5)
+
+            for option in created["poll"]["options"][:2]:
+                await socket.send_json_to({"action": "vote_poll", "chat_id": created["chat_id"], "option_id": option["id"]})
+                update = await socket.receive_json_from(timeout = 5)
+
+            await socket.disconnect()
+            return update
+
+        update = async_to_sync(scenario)()
+
+        self.assertEqual([option["votes_count"] for option in update["poll"]["options"]], [1, 1, 0])
+        self.assertEqual(update["poll"]["total_voters"], 1)
+
+    def test_invalid_polls_and_foreign_votes_are_rejected(self):
+        from asgiref.sync import async_to_sync
+        from app.chat_rooms import create_group_chat, create_poll_for_chat
+        from app.models import Chat, ChatPoll
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id])
+        other_room, _other_system_message = create_group_chat(self.boris, "Iná", [self.anna.id])
+        foreign_chat = Chat.objects.create(room = other_room, sender = self.boris, message_type = "poll", content = "Cudzia?")
+        foreign_poll = create_poll_for_chat(foreign_chat, "Cudzia?", ["Áno", "Nie"], False)
+        foreign_option_id = foreign_poll.options.first().id
+
+        invalid_payloads = [
+            {"action": "create_poll", "question": "  ", "options": ["A", "B"]},
+            {"action": "create_poll", "question": "Otázka?", "options": ["A"]},
+            {"action": "create_poll", "question": "Otázka?", "options": [str(number) for number in range(9)]},
+            {"action": "create_poll", "question": "Otázka?", "options": ["A", " "]},
+            {"action": "create_poll", "question": "Otázka?", "options": ["Áno", "áno"]},
+            {"action": "create_poll", "question": "Otázka?", "options": ["A", "B"], "allow_multiple": "yes"},
+            {"action": "create_poll", "question": "x" * 256, "options": ["A", "B"]},
+            {"action": "vote_poll", "chat_id": foreign_chat.id, "option_id": foreign_option_id}, # A Poll Of Another Room
+        ]
+
+        async def scenario():
+            group_socket = self.communicator(self.owner, f"/ws/chat/room/{room.id}/")
+            dm_socket = self.communicator(self.owner, "/ws/chat/anna/")
+            self.assertTrue((await group_socket.connect())[0])
+            self.assertTrue((await dm_socket.connect())[0])
+
+            errors = []
+
+            for payload in invalid_payloads:
+                await group_socket.send_json_to(payload)
+                errors.append((await group_socket.receive_json_from(timeout = 5))["error"])
+
+            await dm_socket.send_json_to({"action": "create_poll", "question": "Otázka?", "options": ["A", "B"]})
+            dm_error = (await dm_socket.receive_json_from(timeout = 5))["error"]
+
+            await group_socket.disconnect()
+            await dm_socket.disconnect()
+            return errors, dm_error
+
+        errors, dm_error = async_to_sync(scenario)()
+
+        self.assertEqual(errors, ["invalid_poll"] * 7 + ["not_allowed"])
+        self.assertEqual(dm_error, "not_allowed") # Polls Are For Group Chats Only
+        self.assertEqual(ChatPoll.objects.count(), 1)
+
+    def test_votes_on_closed_poll_and_poll_edits_are_refused(self):
+        from asgiref.sync import async_to_sync
+        from app.chat_rooms import create_group_chat, create_poll_for_chat
+        from app.models import Chat, ChatPoll
+
+        room, _system_message = create_group_chat(self.owner, "Partia", [self.anna.id])
+        poll_chat = Chat.objects.create(room = room, sender = self.owner, message_type = "poll", content = "Otázka?")
+        poll = create_poll_for_chat(poll_chat, "Otázka?", ["A", "B"], False)
+        ChatPoll.objects.filter(id = poll.id).update(is_closed = True)
+        option_id = poll.options.first().id
+
+        async def scenario():
+            socket = self.communicator(self.owner, f"/ws/chat/room/{room.id}/")
+            self.assertTrue((await socket.connect())[0])
+
+            await socket.send_json_to({"action": "vote_poll", "chat_id": poll_chat.id, "option_id": option_id})
+            vote_error = await socket.receive_json_from(timeout = 5)
+            await socket.send_json_to({"action": "edit", "chat_id": poll_chat.id, "message": "Iná otázka?"})
+            edit_error = await socket.receive_json_from(timeout = 5)
+
+            await socket.disconnect()
+            return vote_error, edit_error
+
+        vote_error, edit_error = async_to_sync(scenario)()
+
+        self.assertEqual(vote_error["error"], "not_allowed")
+        self.assertEqual(edit_error["error"], "not_allowed")
+        self.assertEqual(Chat.objects.get(id = poll_chat.id).content, "Otázka?")
+
 class ChatRoomManagementTests(SecurityTestCase):
     def setUp(self):
         import tempfile
@@ -970,3 +1155,120 @@ class ChatRoomRemovalSocketTests(TransactionTestCase):
 
         self.assertEqual(event["removed_user_ids"], [self.anna.id])
         self.assertEqual(closed["type"], "websocket.close")
+
+class FriendsActivityTests(SecurityTestCase):
+    def setUp(self):
+        super().setUp()
+        from app.models import FollowRelation
+        self.author = make_user("activity_author")
+        self.friend = make_user("activity_friend")
+        self.stranger = make_user("activity_stranger")
+        FollowRelation.objects.create(from_user = self.friend, to_user = self.author, status = "accepted")
+
+    def share_workout(self):
+        from app.models import RecordedActivity
+        self.api.force_authenticate(self.author)
+
+        response = self.api.post("/native-api/new-activity/", {"new_activity_data": {
+            "elapsed_time": 1800 * 1000, "gained_xp": 50, "type": "Push", "day": 1, "training_plan_summary": []
+        }}, format = "json")
+        self.assertEqual(response.status_code, 201, response.content)
+        workout_id = response.json()["activity_id"]
+
+        response = self.api.post("/native-api/upload-friends-activity/", {"activity_id": str(workout_id), "description": "Leg day", "location": "Bratislava", "latitude": "48.14", "longitude": "17.10", "allow_comments": "True"}, format = "multipart")
+        self.assertEqual(response.status_code, 201, response.content)
+        return RecordedActivity.objects.get(public_id = response.json()["activity_id"])
+
+    def test_shared_workout_copies_server_metrics_and_can_be_shared_once(self):
+        activity = self.share_workout()
+        self.assertEqual(activity.elapsed_time, 1800)
+        self.assertEqual(activity.type, "Push")
+        self.assertAlmostEqual(activity.coordinates.y, 48.14)
+
+        response = self.api.post("/native-api/upload-friends-activity/", {"activity_id": str(activity.activity_id)}, format = "multipart")
+        self.assertEqual(response.status_code, 400)
+
+    def test_cannot_share_without_a_workout(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        self.api.force_authenticate(self.author)
+        photo = SimpleUploadedFile("photo.jpg", b"not-a-workout", content_type = "image/jpeg")
+
+        response = self.api.post("/native-api/upload-friends-activity/", {"description": "Photos only", "selected_media": [photo]}, format = "multipart")
+        self.assertEqual(response.status_code, 400)
+
+    def test_cannot_share_someone_elses_workout(self):
+        self.api.force_authenticate(self.stranger)
+        other = Activity.objects.create(user = self.author, elapsed_time = 60, gained_xp = 1)
+
+        response = self.api.post("/native-api/upload-friends-activity/", {"activity_id": str(other.id)}, format = "multipart")
+        self.assertEqual(response.status_code, 404)
+
+    def test_feed_shows_followed_and_own_activities_only(self):
+        activity = self.share_workout()
+
+        for user, expected in ((self.author, [activity.public_id]), (self.friend, [activity.public_id]), (self.stranger, [])):
+            self.api.force_authenticate(user)
+            response = self.api.get("/native-api/get-friends-activity/")
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual([one["id"] for one in response.json()["activities"]], expected)
+
+        self.api.force_authenticate(self.friend)
+        item = self.api.get("/native-api/get-friends-activity/").json()["activities"][0]
+        self.assertEqual(item["workout"]["elapsed_time"], 1800)
+        self.assertTrue(item["user"]["has_follow"])
+
+    def test_like_toggle_and_likers_respect_visibility(self):
+        activity = self.share_workout()
+
+        self.api.force_authenticate(self.stranger)
+        self.assertEqual(self.api.post("/native-api/toggle-friends-activity-like/", {"activity_id": activity.public_id}, format = "json").status_code, 404)
+
+        self.api.force_authenticate(self.friend)
+        response = self.api.post("/native-api/toggle-friends-activity-like/", {"activity_id": activity.public_id}, format = "json")
+        self.assertEqual(response.json()["likes"], 1)
+
+        response = self.api.post("/native-api/get-users-who-liked-activity/", {"activity_id": activity.public_id}, format = "json")
+        self.assertEqual([one["username"] for one in response.json()["users"]], ["activity_friend"])
+
+        response = self.api.post("/native-api/toggle-friends-activity-like/", {"activity_id": activity.public_id}, format = "json")
+        self.assertEqual(response.json()["likes"], 0)
+
+    def test_nested_comments_stop_at_level_five(self):
+        activity = self.share_workout()
+        self.api.force_authenticate(self.friend)
+
+        parent_id = None
+
+        for level in range(1, 6):
+            response = self.api.post("/native-api/add-friends-activity-comment/", {"activity_id": activity.public_id, "comment": f"Level {level}", "parent_id": parent_id}, format = "json")
+            self.assertEqual(response.status_code, 201, response.content)
+            self.assertEqual(response.json()["comment"]["level"], level)
+            parent_id = response.json()["comment"]["id"]
+
+        response = self.api.post("/native-api/add-friends-activity-comment/", {"activity_id": activity.public_id, "comment": "Too deep", "parent_id": parent_id}, format = "json")
+        self.assertEqual(response.status_code, 400)
+
+        response = self.api.get("/native-api/get-friends-activity-comments/", {"activity_id": activity.public_id})
+        self.assertEqual(len(response.json()["visible_comments"]), 5)
+
+        response = self.api.post("/native-api/toggle-friends-activity-comment-like/", {"comment_id": parent_id}, format = "json")
+        self.assertTrue(response.json()["has_like"])
+
+    def test_disabled_comments_reject_new_comments(self):
+        activity = self.share_workout()
+        self.api.post("/native-api/edit-friends-activity-settings/", {"activity_id": activity.public_id, "setting": "allow_comments", "action": False}, format = "json")
+
+        self.api.force_authenticate(self.friend)
+        response = self.api.post("/native-api/add-friends-activity-comment/", {"activity_id": activity.public_id, "comment": "Hi"}, format = "json")
+        self.assertEqual(response.status_code, 400)
+
+    def test_only_author_can_delete(self):
+        from app.models import RecordedActivity
+        activity = self.share_workout()
+
+        self.api.force_authenticate(self.friend)
+        self.assertEqual(self.api.post("/native-api/delete-friends-activity/", {"activity_id": activity.public_id}, format = "json").status_code, 404)
+
+        self.api.force_authenticate(self.author)
+        self.assertEqual(self.api.post("/native-api/delete-friends-activity/", {"activity_id": activity.public_id}, format = "json").status_code, 200)
+        self.assertFalse(RecordedActivity.objects.filter(pk = activity.pk).exists())

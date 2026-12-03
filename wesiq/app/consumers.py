@@ -12,7 +12,7 @@ from django.conf import settings
 from django.http.request import validate_host
 from urllib.parse import urlparse
 from .security import visible_posts_q
-from .chat_rooms import GroupChatError, get_dm_partner, get_or_create_dm_room, room_group_name, touch_room, serialize_reply_preview
+from .chat_rooms import GroupChatError, get_dm_partner, get_or_create_dm_room, room_group_name, touch_room, serialize_reply_preview, clean_poll_input, create_poll_for_chat, get_poll_with_votes, toggle_poll_vote, serialize_poll
 from django.db.models import Avg
 from django.utils import timezone as django_timezone
 
@@ -140,7 +140,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
         await self.send(text_data = json.dumps({"action": "error", "error": code}))
 
     # Function For Send A New Message To The Room And Notify The Members Who Didn't Mute The Sender
-    async def broadcast_new_message(self, chat_id, formatted_time, message_type, notification_message, message = None, attachments = None, post = None, voice_message = None, article = None, reply_on = None):
+    async def broadcast_new_message(self, chat_id, formatted_time, message_type, notification_message, message = None, attachments = None, post = None, voice_message = None, article = None, reply_on = None, poll = None):
         recipient_ids = await self.get_notification_recipient_ids()
 
         for recipient_id in recipient_ids:
@@ -176,6 +176,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 "post": post,
                 "voice_message": voice_message,
                 "article": article,
+                "poll": poll,
                 "formatted_time": formatted_time,
                 "sender_id": self.sender.id,
                 "sender_username": self.sender.username,
@@ -323,6 +324,32 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
             await self.broadcast_new_message(new_chat["id"], new_chat["formatted_time"], "article", notification_message, article = new_chat["article"])
 
+        # Create Poll Action (Group Chats Only)
+        elif action == "create_poll":
+            if not self.room.is_group:
+                return await self.send_error("not_allowed")
+
+            cleaned_poll = clean_poll_input(json_data.get("question"), json_data.get("options"), json_data.get("allow_multiple", False))
+
+            if cleaned_poll is None:
+                return await self.send_error("invalid_poll")
+
+            new_chat, poll_data = await self.save_poll(*cleaned_poll)
+
+            await self.broadcast_new_message(new_chat.id, new_chat.formatted_time, "poll", f"📊 {poll_data['question']}", message = poll_data["question"], poll = poll_data)
+
+        # Vote Poll Action (Tapping The Option The User Already Voted For Takes The Vote Back)
+        elif action == "vote_poll":
+            chat_id = int(json_data["chat_id"]) # Gets The Chat ID Of The Poll Message
+            option_id = int(json_data["option_id"]) # Gets The Option ID
+
+            poll_data = await self.vote_on_poll(chat_id, option_id)
+
+            if poll_data is None:
+                return await self.send_error("not_allowed")
+
+            await self.channel_layer.group_send(self.room_group_name, {"type": "poll_updated", "chat_id": chat_id, "poll": poll_data})
+
     # Function For Send Data Of The New Message To The Front-End
     async def new(self, event):
         await self.send(text_data = json.dumps({
@@ -337,6 +364,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
             "post": event.get("post", None),
             "voice_message": event.get("voice_message", None),
             "article": event.get("article", None),
+            "poll": event.get("poll", None),
             "formatted_time": event["formatted_time"],
             "sender_id": event["sender_id"],
             "sender_username": event.get("sender_username"),
@@ -395,6 +423,14 @@ class ChatConsumer(AsyncWebsocketConsumer):
             "action": "remove_reaction",
             "chat_id": event["chat_id"],
             "emoji": event["emoji"]
+        }))
+
+    # Function For Send The New Votes Of A Poll To The Front-End
+    async def poll_updated(self, event):
+        await self.send(text_data = json.dumps({
+            "action": "poll_updated",
+            "chat_id": event["chat_id"],
+            "poll": event["poll"]
         }))
 
     # ---------- Room ----------
@@ -533,7 +569,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
     # Function For Edit The Message
     @database_sync_to_async
     def edit_message(self, id, content):
-        message_for_edit = self.conversation_messages().filter(id = id, sender = self.sender, post__isnull = True).first() # Gets The Message For Edit (Own Text Message In This Conversation)
+        message_for_edit = self.conversation_messages().filter(id = id, sender = self.sender, post__isnull = True).exclude(message_type = "poll").first() # Gets The Message For Edit (Own Text Message In This Conversation; A Poll's Text Is Its Question)
 
         if not message_for_edit or message_for_edit.is_older_than_15_minutes:
             return False
@@ -726,6 +762,26 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 "average_rating": new_chat_with_shared_article.average_rating
             }
         }
+
+    # Function For Save A New Poll Message (The Question Is Also Its Text, So Reply Quotes Show It)
+    @database_sync_to_async
+    def save_poll(self, question, options, allow_multiple):
+        with transaction.atomic():
+            new_chat = self.create_chat(content = question, message_type = "poll")
+            poll = create_poll_for_chat(new_chat, question, options, allow_multiple)
+
+        return new_chat, serialize_poll(get_poll_with_votes(poll.id))
+
+    # Function For Vote In A Poll Of This Conversation (Returns The New Poll Data, None When Voting Isn't Possible)
+    @database_sync_to_async
+    def vote_on_poll(self, chat_id, option_id):
+        poll_message = self.conversation_messages().filter(id = chat_id, message_type = "poll").select_related("poll").first()
+        poll = getattr(poll_message, "poll", None) if poll_message else None
+
+        if poll is None or not toggle_poll_vote(poll, option_id, self.sender):
+            return None
+
+        return serialize_poll(get_poll_with_votes(poll.id))
 
 class NotificationConsumer(AsyncWebsocketConsumer):
     # Function For Connect

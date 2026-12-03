@@ -2,7 +2,7 @@ from pathlib import Path
 from celery import shared_task
 from django.utils import timezone
 from datetime import timedelta
-from app.models import Users, Reviews, Articles, Exercises, Activity, PostMedia, ChatAttachment, ChatSettings
+from app.models import Users, Reviews, Articles, Exercises, Activity, PostMedia, ChatAttachment, ChatSettings, RecordedActivityMedia
 import os, shutil, io, subprocess, math, random, json, re, datetime
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
@@ -1392,6 +1392,203 @@ def compressVideoAttachment(self, logged_in_user_id, chat_attachment_id):
 
     except Exception as error:
         message = "An Error Occurred During Video Compression."
+        raise Exception(message) from error
+
+# Function For Get The Subscription Plan Of The User ("free", "basic" Or "premium")
+def getSubscriptionPlan(user_id):
+    user = Users.objects.select_related("subscription").get(id = user_id) # Gets The User
+
+    if hasattr(user, "subscription") and user.subscription and user.subscription.is_active:
+        return user.subscription.plan or "free"
+
+    return "free"
+
+@shared_task(bind = True)
+def compressActivityImage(self, activity_media_id, logged_in_user_id):
+    try:
+        self.update_state(state = "PROGRESS", meta = {"percentage": 10}) # 10%
+
+        media_object = RecordedActivityMedia.objects.select_related("activity").get(id = activity_media_id) # Gets The Activity Media
+
+        # Idempotency: A Retried / Duplicated Task Must Not Re-Compress (And Delete) An Already Processed File
+        if media_object.is_processed:
+            return "Activity Image Was Already Processed."
+
+        # If The File Was Not Found
+        if not media_object.file:
+            message = "The Image To Compress Was Not Found."
+            raise Exception(message)
+
+        old_file_path = media_object.file.path # Stores The File Path Of The Original File
+        original_size = media_object.file.size # Gets The Original Size
+
+        self.update_state(state = "PROGRESS", meta = {"percentage": 50}) # 50%
+
+        with Image.open(media_object.file) as image:
+            # Resizes The Image
+            max_width = 1920
+
+            if image.width > max_width:
+                ratio = max_width / float(image.width)
+                new_height = int(float(image.height) * float(ratio))
+                image = image.resize((max_width, new_height), Image.Resampling.LANCZOS)
+
+            # Converts The Image To RGB Format
+            if image.mode in ("RGBA", "P"):
+                image = image.convert("RGB")
+
+            subscription_plan = getSubscriptionPlan(logged_in_user_id) # Gets The Subscription Plan
+            quality = 90 if subscription_plan == "premium" else 70 if subscription_plan == "basic" else 40 # 40% For No Subscribers, 70% For Basic, 90% For Premium
+
+            # Stores To Memory
+            buffer = io.BytesIO()
+            image.save(buffer, format = "JPEG", quality = quality, optimize = True, progressive = True) # Compresses The Image
+
+            compressed_size = buffer.tell() # Gets The Compressed Size
+
+            # Saves The Data To The Database
+            media_object.file.save(f"IMG-{activity_media_id}.jpg", ContentFile(buffer.getvalue()), save = False)
+            media_object.is_processed = True
+            media_object.original_size = original_size # Saves The Original Size
+            media_object.compressed_size = compressed_size # Saves The Compressed Size
+            media_object.save(update_fields = ["file", "is_processed", "original_size", "compressed_size"])
+
+        media_object.file.close()
+
+        # Removes Original Image File From Disk
+        if os.path.exists(old_file_path) and old_file_path != media_object.file.path:
+            os.remove(old_file_path)
+
+        return "Activity Image Was Successfully Compressed."
+
+    except RecordedActivityMedia.DoesNotExist as error:
+        message = "Activity Image Does Not Exist."
+        raise Exception(message) from error
+
+    except Exception as error:
+        message = "An Error Occurred During Activity Image Compression."
+        raise Exception(message) from error
+
+@shared_task(bind = True)
+def compressActivityVideo(self, logged_in_user_id, activity_media_id, custom_thumbnail_path = None):
+    try:
+        media_object = RecordedActivityMedia.objects.select_related("activity").get(id = activity_media_id) # Gets The Activity Media
+
+        # Idempotency: A Retried / Duplicated Task Must Not Re-Compress (And Delete) An Already Processed File
+        if media_object.is_processed:
+            return "Activity Video Was Already Processed."
+
+        # If The File Was Not Found
+        if not media_object.file:
+            message = "The Video To Compress Was Not Found."
+            raise Exception(message)
+
+        self.update_state(state = "PROGRESS", meta = {"percentage": 10}) # 10%
+
+        input_path = media_object.file.path # Gets The Input Path
+        old_file_path = input_path # Stores The File Path Of The Original File
+
+        # Thumbnail Generation
+
+        # Custom Thumbnail
+        if custom_thumbnail_path and default_storage.exists(custom_thumbnail_path):
+            try:
+                with default_storage.open(custom_thumbnail_path, "rb") as f:
+                    media_object.thumbnail.save(f"THUMB-{activity_media_id}.jpg", ContentFile(f.read()), save = False)
+
+                RecordedActivityMedia.objects.filter(id = activity_media_id).update(thumbnail = media_object.thumbnail.name)
+                default_storage.delete(custom_thumbnail_path) # Deletes Temporary Thumbnail Path From The Default Storage
+
+            except Exception:
+                custom_thumbnail_path = None # Fallback For Default Auto-Generated Thumbnail
+
+        # Auto-Generated Thumbnail
+        if not custom_thumbnail_path:
+            thumb_temp_path = os.path.join(settings.MEDIA_ROOT, "temp", f"activity_thumb_{activity_media_id}.jpg")
+            os.makedirs(os.path.dirname(thumb_temp_path), exist_ok = True)
+
+            # Gets The Frame From The First Second Of The Video
+            thumb_command = [
+                "ffmpeg", "-y", "-ss", "00:00:01", "-i", input_path,
+                "-vframes", "1", "-q:v", "2", thumb_temp_path
+            ]
+
+            try:
+                subprocess.run(thumb_command, check = True, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL)
+
+                with open(thumb_temp_path, "rb") as f:
+                    media_object.thumbnail.save(f"THUMB-{activity_media_id}.jpg", ContentFile(f.read()), save = False)
+
+                RecordedActivityMedia.objects.filter(id = activity_media_id).update(thumbnail = media_object.thumbnail.name)
+
+            except subprocess.CalledProcessError:
+                message = "Video Is Shorter Than 1 Second."
+                raise Exception(message)
+
+            finally:
+                # Removes Temporary Thumbnail Image File From Disk
+                if os.path.exists(thumb_temp_path):
+                    os.remove(thumb_temp_path)
+
+        self.update_state(state = "PROGRESS", meta = {"percentage": 30}) # 30%
+
+        # Video Compression
+
+        subscription_plan = getSubscriptionPlan(logged_in_user_id) # Gets The Subscription Plan
+        crf = "21" if subscription_plan == "premium" else "26" if subscription_plan == "basic" else "32" # Video Quality (Lower Is Better)
+        audio_bitrate = "192k" if subscription_plan == "premium" else "128k" if subscription_plan == "basic" else "96k" # Video's Audio Bitrate
+
+        video_temp_path = os.path.join(settings.MEDIA_ROOT, "temp", f"activity_video_{activity_media_id}.mp4")
+
+        # FFmpeg Compression Command (Muted Videos Drop The Audio Stream)
+        command = [
+            "ffmpeg", "-y", "-i", input_path,
+            "-c:v", "libx264", # Video Codec
+            "-crf", crf, # Video Quality
+            "-preset", "fast", # Fast Compression
+            "-vf", "scale=-2:'min(720,ih)'", # Max. 720p, Never Upscales
+            "-pix_fmt", "yuv420p", # Plays On Every Device
+            "-movflags", "+faststart", # Starts Playing Before The Whole File Is Downloaded
+        ] + (["-an"] if media_object.is_muted else ["-c:a", "aac", "-b:a", audio_bitrate]) + [video_temp_path]
+
+        try:
+            subprocess.run(command, check = True, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL)
+
+            original_size = os.path.getsize(input_path) # Gets The Original Size
+            compressed_size = os.path.getsize(video_temp_path) # Gets The Compressed Size
+
+            self.update_state(state = "PROGRESS", meta = {"percentage": 90}) # 90%
+
+            with open(video_temp_path, "rb") as f:
+                media_object.file.save(f"VID-{activity_media_id}.mp4", ContentFile(f.read()), save = False)
+
+        finally:
+            # Removes Temporary Video File From Disk
+            if os.path.exists(video_temp_path):
+                os.remove(video_temp_path)
+
+        # Saves The Data To The Database
+        media_object.is_processed = True
+        media_object.original_size = original_size
+        media_object.compressed_size = compressed_size
+        media_object.save(update_fields = ["file", "is_processed", "original_size", "compressed_size"])
+
+        # Removes Original Video File From Disk
+        if os.path.exists(old_file_path) and old_file_path != media_object.file.path:
+            os.remove(old_file_path)
+
+        return "Activity Video Was Successfully Compressed."
+
+    except RecordedActivityMedia.DoesNotExist as error:
+        message = "Activity Video Does Not Exist."
+        raise Exception(message) from error
+
+    except subprocess.CalledProcessError as error:
+        message = "FFmpeg Error Occurred During Activity Video Compression."
+        raise Exception(message) from error
+
+    except Exception as error:
+        message = "An Error Occurred During Activity Video Compression."
         raise Exception(message) from error
 
 @shared_task(bind = True)

@@ -3,8 +3,8 @@ from app.templatetags.filters import article_image_version
 from django.db.models import F, Exists, OuterRef, Value, BooleanField, Prefetch
 from django.utils.translation import gettext as _
 from django.utils import translation
-from app.models import Users, ChatRoom, ChatRoomMember, FollowRelation, SpecialBadges, UserDailyOfficialTasks, UsersReport, Activity, Reviews, ReviewReport, Articles, ArticleRating, ArticleForum, ArticleForumReport, ArticleVisitor, OfficialTrainingPlan, TrainingPlan, Exercises, OfficialTasks, CustomTasks, Transactions, Subscription, Post, PostReport, PostMedia, SeenPost, VideoView, PostForum, PostForumReport, BioLinks, Chat, MessageReaction, ChatAttachment, VoiceMessage, MutedUser, ChatSettings, ContactMessage
-from ..tasks import compressImage, compressVideo, compressImageAttachment, compressVideoAttachment, compressChatBackgroundImage
+from app.models import Users, ChatRoom, ChatRoomMember, FollowRelation, SpecialBadges, UserDailyOfficialTasks, UsersReport, Activity, Reviews, ReviewReport, Articles, ArticleRating, ArticleForum, ArticleForumReport, ArticleVisitor, OfficialTrainingPlan, TrainingPlan, Exercises, OfficialTasks, CustomTasks, Transactions, Subscription, Post, PostReport, PostMedia, SeenPost, VideoView, PostForum, PostForumReport, BioLinks, Chat, MessageReaction, ChatAttachment, VoiceMessage, MutedUser, ChatSettings, ContactMessage, RecordedActivity, RecordedActivityForum, RecordedActivityMedia
+from ..tasks import compressImage, compressVideo, compressImageAttachment, compressVideoAttachment, compressChatBackgroundImage, compressActivityImage, compressActivityVideo
 from django.conf import settings
 from django.utils import timezone
 from django.db.models import Q
@@ -49,8 +49,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.password_validation import validate_password
 from app.forms import editAccountForm
 from app.revenuecat import RevenueCatError, syncUserSubscription
-from app.chat_rooms import GroupChatError, GroupAdminRequiredError, get_or_create_dm_room, serialize_room, serialize_reply_preview, add_group_members, remove_group_member, change_group_avatar, broadcast_system_message, create_group_chat as create_group_chat_room
-from app.security import (issue_password_reset_code, verify_password_reset_code, clear_password_reset_code, revoke_user_refresh_tokens, visible_posts_q, EDITABLE_POST_SETTINGS, parse_bool, record_activity, ActivityValidationError, is_xp_boost_available, validate_uploaded_image, clean_bio_link, clean_post_comment, CommentValidationError, is_moderation_suspended, clean_language)
+from app.chat_rooms import GroupChatError, GroupAdminRequiredError, get_or_create_dm_room, serialize_room, serialize_reply_preview, add_group_members, remove_group_member, change_group_avatar, broadcast_system_message, create_group_chat as create_group_chat_room, get_chat_poll, serialize_poll, poll_preview_text
+from app.security import (issue_password_reset_code, verify_password_reset_code, clear_password_reset_code, revoke_user_refresh_tokens, visible_posts_q, visible_activities_q, EDITABLE_POST_SETTINGS, EDITABLE_ACTIVITY_SETTINGS, parse_bool, record_activity, ActivityValidationError, is_xp_boost_available, validate_uploaded_image, clean_bio_link, clean_post_comment, clean_activity_comment, CommentValidationError, is_moderation_suspended, clean_language)
 import jwt
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
@@ -915,7 +915,8 @@ def get_logged_in_user(request):
             "follow_requests": follow_requests_data if user.private_account else None,
             "followers_amount": len(user.accepted_followers),
             "subscription": subscription,
-            "data_saving_mode": user.data_saving_mode
+            "data_saving_mode": user.data_saving_mode,
+            "saved_official_training_plans": list(user.saved_official_training_plans.values_list("training_plan_key", flat = True).distinct())
         }
 
         return Response({
@@ -3900,9 +3901,12 @@ def new_activity(request):
                 "message": str(_("Údaje o aktivite sú neplatné."))
             }, status = 400)
 
+        recorded_activity_id = Activity.objects.filter(user_id = logged_in_user_id).order_by("-end_time", "-id").values_list("id", flat = True).first() # Gets The ID Of The Just Recorded Workout (record_activity Serialises Submissions Per User)
+
         return Response({
             "success": True, 
             "gained_xp": gained_xp,
+            "activity_id": recorded_activity_id,
             "message": str(_("Aktivita bola úspešne zaznamenaná."))
         }, status = 201)
 
@@ -3912,6 +3916,862 @@ def new_activity(request):
         return Response({
             "success": False, 
             "message": str(_("Pri zaznamenávaní aktivity došlo k chybe."))
+        }, status = 500)
+
+MAX_ACTIVITY_MEDIA = 5 # Same As The Native App (MAX_MEDIA_COUNT)
+MAX_ACTIVITY_DESCRIPTION_LENGTH = 500 # Mirrors RecordedActivity.description max_length
+MAX_ACTIVITY_LOCATION_LENGTH = 255 # Mirrors RecordedActivity.location max_length
+
+# Function For Get The Upload Limits Of The User (Same Rules As upload_post)
+def getMediaUploadLimits(user):
+    subscription_plan = user.subscription.plan if hasattr(user, "subscription") and user.subscription and user.subscription.is_active else "free" # Gets The Subscription Plan
+
+    return {
+        "max_image_size": 2 * 1000 * 1000 if subscription_plan == "free" else 10 * 1000 * 1000, # 2MB For No Subscribers, 10MB For Subscribers
+        "max_video_size": 100 * 1000 * 1000 if subscription_plan == "premium" else 50 * 1000 * 1000 if subscription_plan == "basic" else 25 * 1000 * 1000, # 25MB / 50MB / 100MB
+        "max_video_duration": 3 * 60 if subscription_plan == "premium" else 2 * 60 if subscription_plan == "basic" else 60 # 1 / 2 / 3 Minutes
+    }
+
+# Function For Get The Base Query Of The Shared Activities With All Related Data
+def getRecordedActivitiesQuery(logged_in_user_id):
+    return RecordedActivity.objects.filter(
+        visible_activities_q(logged_in_user_id)
+    ).select_related(
+        "user__subscription"
+    ).prefetch_related(
+        # Gets Only The Finished Media In The Selected Order
+        Prefetch(
+            "media",
+            queryset = RecordedActivityMedia.objects.filter(is_processed = True).order_by("order", "id"),
+            to_attr = "processed_media"
+        ),
+
+        # Gets Only The IDs Of The Users Who Liked The Activity
+        Prefetch(
+            "likes_from_users",
+            queryset = Users.objects.only("id"),
+            to_attr = "liking_users"
+        )
+    ).annotate(
+        comments_amount = Count("comments", distinct = True),
+        processing_media_amount = Count("media", filter = Q(media__is_processed = False), distinct = True),
+
+        # Creates The Has Follow Column (True If The Logged In User Is Following The Author)
+        has_follow = Exists(
+            FollowRelation.objects.filter(
+                from_user_id = logged_in_user_id,
+                to_user_id = OuterRef("user_id"),
+                status = "accepted"
+            )
+        ),
+
+        # Creates The Has Pending Follow Request Column (True If The Logged In User Has Pending Follow Request)
+        has_pending_follow_request = Exists(
+            FollowRelation.objects.filter(
+                from_user_id = logged_in_user_id,
+                to_user_id = OuterRef("user_id"),
+                status = "pending"
+            )
+        )
+    ).distinct()
+
+# Function For Create Valid Format Of One Shared Activity For JSON Response
+def serializeRecordedActivity(one_activity):
+    return {
+        "id": one_activity.public_id,
+
+        "user": {
+            "id": one_activity.user.id,
+            "first_name": one_activity.user.first_name,
+            "last_name": one_activity.user.last_name,
+            "username": one_activity.user.username,
+            "profile_picture_name": one_activity.user.profile_picture_name,
+            "private_account": one_activity.user.private_account,
+            "has_follow": one_activity.has_follow,
+            "has_pending_follow_request": one_activity.has_pending_follow_request,
+
+            "subscription": {
+                "is_active": one_activity.user.subscription.is_active
+            } if hasattr(one_activity.user, "subscription") and one_activity.user.subscription else None
+        },
+
+        "description": one_activity.description or None,
+        "location": one_activity.location or None,
+
+        "coordinates": {
+            "latitude": str(one_activity.coordinates.y),
+            "longitude": str(one_activity.coordinates.x)
+        } if one_activity.coordinates else None,
+
+        # Recorded Workout (Copied From The Activity, Which Is Deleted After 2 Weeks)
+        "workout": {
+            "elapsed_time": one_activity.elapsed_time,
+            "gained_xp": one_activity.gained_xp,
+            "type": one_activity.type,
+            "training_plan_summary": one_activity.training_plan_summary or []
+        } if one_activity.elapsed_time > 0 else None,
+
+        "media": [
+            {
+                "id": one_media.id,
+                "file": one_media.file.name if one_media.file else None,
+                "thumbnail": one_media.thumbnail.name if one_media.thumbnail else None,
+                "is_video": one_media.is_video,
+                "is_muted": one_media.is_muted
+            }
+
+            for one_media in one_activity.processed_media
+        ],
+
+        "processing_media_amount": one_activity.processing_media_amount,
+        "allow_comments": one_activity.allow_comments,
+        "likes": one_activity.likes,
+        "likes_from_users": [one_user.id for one_user in one_activity.liking_users],
+        "comments_amount": one_activity.comments_amount,
+        "created_at": one_activity.created_at.isoformat()
+    }
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def get_friends_activity(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+        page_number = request.GET.get("page", 1) # Gets The Current Page Number
+
+        activities = getRecordedActivitiesQuery(logged_in_user.id).order_by("-created_at", "-id") # Gets The Own Activities And Activities Of The Followed Users (Newest First)
+
+        paginator = Paginator(activities, 3) if logged_in_user.data_saving_mode else Paginator(activities, 10) # Divides The Activities By Maximum 10 Per Page (3 When The Logged In User Has Data Saving Mode Enabled)
+
+        try:
+            page_activities = paginator.page(page_number) # Gets Only The Activities For The Selected Page
+
+        except Exception:
+            # A Page After The Last One (E.g. Activities Were Deleted Meanwhile) Ends The Feed
+            return Response({
+                "success": True,
+                "has_next": False,
+                "activities": [],
+                "message": str(_("Aktivity boli úspešné nájdené."))
+            }, status = 200)
+
+        return Response({
+            "success": True,
+            "has_next": page_activities.has_next(),
+            "activities": [serializeRecordedActivity(one_activity) for one_activity in page_activities],
+            "message": str(_("Aktivity boli úspešné nájdené."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while loading the activities.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri načítaní aktivít došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser])
+def upload_friends_activity(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+        logged_in_user_id = request.user.id # Gets The Logged In User ID
+
+        description = str(request.data.get("description", "") or "").strip() # Gets The Description
+        location = str(request.data.get("location", "") or "").strip() # Gets The Location
+        latitude = request.data.get("latitude", None) # Gets The Latitude
+        longitude = request.data.get("longitude", None) # Gets The Longitude
+        allow_comments = parse_bool(request.data.get("allow_comments", True)) # Gets The Information If The Comments Are Allowed
+        activity_id = request.data.get("activity_id", None) # Gets The ID Of The Recorded Workout
+
+        selected_media = request.FILES.getlist("selected_media") # Gets The Selected Photos And Videos
+        selected_thumbnails = {one_file.name: one_file for one_file in request.FILES.getlist("select_thumbnail")} # Gets The Selected Video Covers By Filename
+
+        if len(description) > MAX_ACTIVITY_DESCRIPTION_LENGTH or len(location) > MAX_ACTIVITY_LOCATION_LENGTH or len(selected_media) > MAX_ACTIVITY_MEDIA:
+            return Response({
+                "success": False,
+                "message": str(_("Údaje o aktivite sú neplatné."))
+            }, status = 400)
+
+        # Only A Finished Workout Can Be Shared (Photos / Videos Are Optional)
+        if activity_id in (None, ""):
+            return Response({
+                "success": False,
+                "message": str(_("Pre zdieľanie aktivity chýbajú potrebné údaje."))
+            }, status = 400)
+
+        # Gets The Recorded Workout (Only The User's Own, Each Workout Can Be Shared Once)
+        try:
+            workout = Activity.objects.get(id = int(activity_id), user_id = logged_in_user_id)
+
+        except (Activity.DoesNotExist, TypeError, ValueError):
+            return Response({
+                "success": False,
+                "message": str(_("Aktivita nebola nájdená."))
+            }, status = 404)
+
+        if RecordedActivity.objects.filter(activity = workout).exists():
+            return Response({
+                "success": False,
+                "message": str(_("Táto aktivita už bola zdieľaná."))
+            }, status = 400)
+
+        # Gets The Coordinates If They Are Valid WGS84 Values
+        coordinates = None
+
+        if latitude not in (None, "") and longitude not in (None, ""):
+            try:
+                latitude, longitude = float(latitude), float(longitude)
+
+                if -90 <= latitude <= 90 and -180 <= longitude <= 180:
+                    coordinates = Point(longitude, latitude, srid = 4326) # Converts Coordinates With GeoDjango
+
+            except (TypeError, ValueError):
+                coordinates = None
+
+        media_data = json.loads(request.data.get("media_data", "[]") or "[]") # Gets The Media Data (Order, Mute And Cover Per Filename)
+
+        # Converts The Media Data To The Dictionary Format (For Example: {"photo1.jpg": {"order": 0, "is_muted": False, "thumbnail_filename": ""}})
+        media_data_dictionary = {
+            str(one_item.get("filename")): {
+                "order": int(one_item.get("order", 0)),
+                "is_muted": bool(one_item.get("is_muted", False)),
+                "thumbnail_filename": str(one_item.get("thumbnail_filename") or "")
+            }
+
+            for one_item in media_data if isinstance(one_item, dict) and one_item.get("filename")
+        }
+
+        limits = getMediaUploadLimits(logged_in_user) # Gets The Upload Limits Of The User
+        pending_tasks = [] # Stores The Compress Tasks (Started Only After The Transaction Is Committed)
+
+        try:
+            with transaction.atomic():
+                # Creates The New Shared Activity
+                new_activity = RecordedActivity.objects.create(
+                    user_id = logged_in_user_id,
+                    activity = workout,
+                    elapsed_time = workout.elapsed_time,
+                    gained_xp = workout.gained_xp,
+                    type = workout.type,
+                    training_plan_summary = workout.training_plan_summary or [],
+                    description = description or None,
+                    location = location or None,
+                    coordinates = coordinates,
+                    allow_comments = allow_comments if allow_comments is not None else True
+                )
+
+                for one_file in selected_media:
+                    file_head = one_file.read(2048) # Reads Head Of File And Validates The Real Format
+                    one_file.seek(0)
+                    mime_type = magic.from_buffer(file_head, mime = True) # Gets The Mime Type
+                    is_video = mime_type.startswith("video/") # Stores The Information If The File Is Video
+
+                    # Catches An Unsupported File
+                    if not (mime_type.startswith("image/") or is_video):
+                        raise ValueError(_("Súbor nemá podporovaný formát:\n%(file)s") % {"file": one_file.name})
+
+                    # Catches Too Large File
+                    if one_file.size > (limits["max_video_size"] if is_video else limits["max_image_size"]):
+                        raise ValueError(_("Súbor je príliš veľký:\n%(file)s") % {"file": one_file.name})
+
+                    if is_video:
+                        # Stores The Video In A Temporary File For The moviepy Library
+                        with tempfile.NamedTemporaryFile(delete = False, suffix = os.path.splitext(one_file.name)[1]) as temporary_file:
+                            for one_chunk in one_file.chunks():
+                                temporary_file.write(one_chunk)
+
+                            temporary_video_path = temporary_file.name # Gets The Temporary Video Path
+
+                        one_file.seek(0)
+
+                        try:
+                            video = VideoFileClip(temporary_video_path) # Opens The Video
+                            duration = video.duration # Gets The Video Duration
+                            video.close() # Closes The Video
+
+                        except Exception:
+                            raise ValueError(_("Pri spracovávaní videa došlo k chybe:\n%(file)s") % {"file": one_file.name})
+
+                        finally:
+                            if os.path.exists(temporary_video_path):
+                                os.remove(temporary_video_path) # Deletes The Temporary Video File
+
+                        # Catches A Too Long Video
+                        if duration > limits["max_video_duration"]:
+                            raise ValueError(_("Video je príliš dlhé:\n%(file)s") % {"file": one_file.name})
+
+                        # Catches A Too Short Video
+                        if duration < MIN_VIDEO_DURATION:
+                            raise ValueError(_("Video je príliš krátke:\n%(file)s") % {"file": one_file.name})
+
+                    file_settings = media_data_dictionary.get(one_file.name, {"order": 0, "is_muted": False, "thumbnail_filename": ""}) # Gets The File Settings
+
+                    # Creates The New Activity Media
+                    new_media = RecordedActivityMedia.objects.create(
+                        activity = new_activity,
+                        file = one_file,
+                        is_video = is_video,
+                        is_muted = file_settings["is_muted"] if is_video else False,
+                        original_filename = one_file.name[:255],
+                        original_size = one_file.size,
+                        order = file_settings["order"]
+                    )
+
+                    custom_thumbnail_path = None # Stores The Custom Thumbnail Path
+                    thumbnail_file = selected_thumbnails.get(file_settings["thumbnail_filename"]) if is_video else None # Gets The Video Cover
+
+                    if thumbnail_file:
+                        try:
+                            validate_uploaded_image(thumbnail_file, max_size = limits["max_image_size"]) # Accepts Only A Real Image As Cover
+                            custom_thumbnail_path = default_storage.save(f"temp/activity_thumb_custom_{new_media.id}", ContentFile(thumbnail_file.read())) # Gets The Custom Thumbnail Path
+
+                        except ValidationError:
+                            custom_thumbnail_path = None # Falls Back To The Auto-Generated Thumbnail
+
+                    pending_tasks.append((new_media.id, is_video, custom_thumbnail_path))
+
+        except ValueError as error:
+            return Response({
+                "success": False,
+                "message": str(error)
+            }, status = 400)
+
+        compress_tasks = [] # Stores All Compress Tasks
+
+        # Starts The Compression (After The Commit, So The Workers Always Find The Media)
+        for media_id, is_video, custom_thumbnail_path in pending_tasks:
+            task = compressActivityVideo.delay(logged_in_user_id, activity_media_id = media_id, custom_thumbnail_path = custom_thumbnail_path) if is_video else compressActivityImage.delay(media_id, logged_in_user_id) # Gets The Compress Task
+            RecordedActivityMedia.objects.filter(id = media_id).update(celery_task_id = task.id) # Lets The Delete Revoke An Unfinished Task
+
+            compress_tasks.append({
+                "task_id": task.id,
+                "activity_media_id": media_id,
+                "activity_id": new_activity.public_id
+            })
+
+        return Response({
+            "success": True,
+            "activity_id": new_activity.public_id,
+            "compress_tasks": compress_tasks,
+            "message": str(_("Aktivita bola úspešne zdieľaná."))
+        }, status = 201)
+
+    except Exception as error:
+        captureError(f"An error occurred while sharing the activity.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri zdieľaní aktivity došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def toggle_friends_activity_like(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+        activity_id = request.data.get("activity_id", None) # Gets The Activity ID
+
+        # If The Information Are Missing
+        if not activity_id:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivita sa nenašla."))
+            }, status = 400)
+
+        try:
+            activity = RecordedActivity.objects.filter(visible_activities_q(logged_in_user.id)).distinct().get(public_id = activity_id) # Gets The Activity (Only If The Viewer Is Allowed To See It)
+
+        except RecordedActivity.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivita nebola nájdená."))
+            }, status = 404)
+
+        with transaction.atomic():
+            has_like = activity.likes_from_users.filter(id = logged_in_user.id).exists() # Checks If The User Has Already Liked The Activity
+
+            # Cancel Like
+            if has_like:
+                activity.likes_from_users.remove(logged_in_user) # Removes The User From Likes From Users In Activity
+                RecordedActivity.objects.filter(pk = activity.pk, likes__gt = 0).update(likes = F("likes") - 1) # Decreases And Updates The Likes Counter
+
+            # Like
+            else:
+                activity.likes_from_users.add(logged_in_user) # Adds The User To Likes From Users In Activity
+                RecordedActivity.objects.filter(pk = activity.pk).update(likes = F("likes") + 1) # Increases And Updates The Likes Counter
+
+        activity.refresh_from_db(fields = ["likes"]) # Reloads The Likes Counter
+
+        return Response({
+            "success": True,
+            "has_like": not has_like,
+            "likes": activity.likes,
+            "message": str(_("Označenie páči sa mi to bolo úspešne odstránené.")) if has_like else str(_("Označenie páči sa mi to bolo úspešne pridané."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while changing a like.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri zmene označenia páči sa mi to došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def get_users_who_liked_activity(request):
+    try:
+        logged_in_user_id = request.user.id # Gets The Logged In User ID
+        activity_id = request.data.get("activity_id", None) # Gets The Activity ID
+
+        # If The Information Are Missing
+        if not activity_id:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivita sa nenašla."))
+            }, status = 400)
+
+        try:
+            activity = RecordedActivity.objects.filter(visible_activities_q(logged_in_user_id)).distinct().get(public_id = activity_id) # Gets The Activity (Only If The Viewer Is Allowed To See It)
+
+        except RecordedActivity.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivita nebola nájdená."))
+            }, status = 404)
+
+        # Gets The Users Who Liked The Activity With The Follow Flags Of The Logged In User
+        users = activity.likes_from_users.filter(
+            account_status = "OK"
+        ).select_related(
+            "subscription"
+        ).annotate(
+            # Creates The Has Follow Column (True If The Logged In User Is Following The User)
+            has_follow = Exists(
+                FollowRelation.objects.filter(
+                    from_user = logged_in_user_id,
+                    to_user = OuterRef("pk"),
+                    status = "accepted"
+                )
+            ),
+
+            # Creates The Has Pending Follow Request Column (True If The Logged In User Has Pending Follow Request)
+            has_pending_follow_request = Exists(
+                FollowRelation.objects.filter(
+                    from_user = logged_in_user_id,
+                    to_user = OuterRef("pk"),
+                    status = "pending"
+                )
+            )
+        ).order_by(
+            "-has_follow",
+            "username"
+        )
+
+        # Creates Valid Format Of Users For JSON Response
+        users = [
+            {
+                "id": one_user.id,
+                "first_name": one_user.first_name,
+                "last_name": one_user.last_name,
+                "username": one_user.username,
+                "profile_picture_name": one_user.profile_picture_name,
+                "private_account": one_user.private_account,
+                "has_follow": one_user.has_follow,
+                "has_pending_follow_request": one_user.has_pending_follow_request,
+
+                "subscription": {
+                    "is_active": one_user.subscription.is_active
+                } if hasattr(one_user, "subscription") and one_user.subscription else None
+            }
+
+            for one_user in users
+        ]
+
+        return Response({
+            "success": True,
+            "users": users,
+            "message": str(_("Používatelia boli úspešne nájdení."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while loading the users who liked the activity.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri načítaní používateľov došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def delete_friends_activity(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+        activity_id = request.data.get("activity_id", None) # Gets The Activity ID
+
+        # If The Information Are Missing
+        if not activity_id:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivitu nie je možné odstrániť bez potrebných údajov."))
+            }, status = 400)
+
+        activities = RecordedActivity.objects.prefetch_related("media") # Gets The Activities With Media
+        if logged_in_user.role not in ("developer", "admin"): activities = activities.filter(user_id = logged_in_user.id) # Only The Author Can Delete (Or An Admin)
+
+        try:
+            activity = activities.get(public_id = activity_id) # Gets The Activity
+
+        except RecordedActivity.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivitu sa nepodarilo odstrániť."))
+            }, status = 404)
+
+        # Stops The Compression Of Unfinished Media (The Files Are Removed By clean_media)
+        for one_media in activity.media.all():
+            if not one_media.is_processed and one_media.celery_task_id:
+                current_app.control.revoke(one_media.celery_task_id, terminate = True)
+
+        activity.delete() # Deletes The Activity (With Media, Comments And Likes)
+
+        return Response({
+            "success": True,
+            "message": str(_("Aktivita bola úspešne odstránená."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while deleting the activity.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri odstraňovaní aktivity došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def edit_friends_activity_settings(request):
+    try:
+        logged_in_user_id = request.user.id # Gets The Logged In User ID
+
+        activity_id = request.data.get("activity_id", None) # Gets The Activity ID
+        setting = request.data.get("setting", None) # Gets The Setting
+        value = parse_bool(request.data.get("action", None)) # Gets The New Value (Strict Boolean)
+
+        # Only The Toggleable Settings Can Be Changed (Never user, public_id, likes, ...)
+        if not activity_id or setting not in EDITABLE_ACTIVITY_SETTINGS or value is None:
+            return Response({
+                "success": False,
+                "message": str(_("Neplatné nastavenie aktivity."))
+            }, status = 400)
+
+        activity = RecordedActivity.objects.filter(public_id = activity_id, user_id = logged_in_user_id).first() # Gets The Activity
+
+        if not activity:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivitu sa nepodarilo upraviť."))
+            }, status = 404)
+
+        setattr(activity, setting, value) # Updates The Given Setting
+        activity.save(update_fields = [setting]) # Saves Only The Updated Setting
+
+        return Response({
+            "success": True,
+            "message": str(_("Aktivita bola úspešne upravená."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while editing the activity.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri úprave aktivity došlo k chybe."))
+        }, status = 500)
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def get_friends_activity_comments(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+
+        page_number = request.GET.get("page", 1) # Gets The Current Page Number
+        activity_id = request.GET.get("activity_id", None) # Gets The Activity ID
+
+        # If The Information Are Missing
+        if not activity_id:
+            return Response({
+                "success": False,
+                "message": str(_("Pre získanie komentárov chýbajú potrebné údaje."))
+            }, status = 400)
+
+        try:
+            activity = RecordedActivity.objects.filter(visible_activities_q(logged_in_user.id)).distinct().get(public_id = activity_id) # Gets The Activity (Only If The Viewer Is Allowed To See It)
+
+        except RecordedActivity.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivita nebola nájdená."))
+            }, status = 404)
+
+        # Gets The Activity Root Comments (Newest First, Like The Post Comments)
+        activity_root_comments = RecordedActivityForum.objects.filter(
+            activity = activity,
+            parent__isnull = True
+        ).select_related(
+            "user__subscription"
+        ).prefetch_related(
+            Prefetch("likes_from_users", queryset = Users.objects.only("id"), to_attr = "liking_users")
+        ).order_by(
+            "-creation_time",
+            "-id"
+        )
+
+        paginator = Paginator(activity_root_comments, 3) if logged_in_user.data_saving_mode else Paginator(activity_root_comments, 10) # Divides The Root Comments By Maximum 10 Per Page (3 When The Logged In User Has Data Saving Mode Enabled)
+
+        try:
+            page_activity_root_comments = paginator.page(page_number) # Gets Only The Root Comments For The Selected Page
+
+        except Exception:
+            return Response({
+                "success": True,
+                "has_next": False,
+                "visible_comments": [],
+                "message": str(_("Komentáre boli úspešné nájdené."))
+            }, status = 200)
+
+        activity_root_comments_ids = [one_comment.id for one_comment in page_activity_root_comments] # Gets All Activity Root Comments IDs
+
+        # Gets The Replies Of The Root Comments (Levels 2 - 5)
+        activity_replies_comments = RecordedActivityForum.objects.filter(
+            Q(parent_id__in = activity_root_comments_ids) | # Level 2 (Reply On Root Comment)
+            Q(parent__parent_id__in = activity_root_comments_ids) | # Level 3 (Reply On Level 2)
+            Q(parent__parent__parent_id__in = activity_root_comments_ids) | # Level 4 (Reply On Level 3)
+            Q(parent__parent__parent__parent_id__in = activity_root_comments_ids), # Level 5 (Reply On Level 4)
+            activity = activity
+        ).select_related(
+            "user__subscription"
+        ).prefetch_related(
+            Prefetch("likes_from_users", queryset = Users.objects.only("id"), to_attr = "liking_users")
+        ).order_by(
+            "creation_time",
+            "id"
+        )
+
+        # Creates Valid Format Of Activity Comments For JSON Response (Root Comments In Page Order, Then Their Replies Oldest First)
+        activity_comments_data = [
+            {
+                "id": one_comment.id,
+
+                "user": {
+                    "id": one_comment.user.id,
+                    "first_name": one_comment.user.first_name,
+                    "last_name": one_comment.user.last_name,
+                    "username": one_comment.user.username,
+                    "profile_picture_name": one_comment.user.profile_picture_name,
+
+                    "subscription": {
+                        "is_active": one_comment.user.subscription.is_active
+                    } if hasattr(one_comment.user, "subscription") and one_comment.user.subscription else None
+                },
+
+                "comment": one_comment.comment,
+                "likes": one_comment.likes,
+                "likes_from_users": [one_user.id for one_user in one_comment.liking_users],
+                "creation_time": one_comment.creation_time.isoformat(),
+                "parent_id": one_comment.parent_id,
+                "level": one_comment.level
+            }
+
+            for one_comment in chain(page_activity_root_comments, activity_replies_comments)
+            if one_comment.user # Comments Of Deleted Users Are Skipped
+        ]
+
+        return Response({
+            "success": True,
+            "has_next": page_activity_root_comments.has_next(),
+            "visible_comments": activity_comments_data,
+            "message": str(_("Komentáre boli úspešné nájdené."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while searching for comments.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri hľadaní komentárov došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def add_friends_activity_comment(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+
+        activity_id = request.data.get("activity_id", None) # Gets The Activity ID
+        comment = request.data.get("comment", None) # Gets The Comment
+        parent_id = request.data.get("parent_id", None) # Gets The Parent ID
+
+        # If The Information Are Missing
+        if not activity_id or not comment:
+            return Response({
+                "success": False,
+                "message": str(_("Pre pridanie komentáru chýbajú potrebné údaje."))
+            }, status = 400)
+
+        try:
+            activity = RecordedActivity.objects.filter(visible_activities_q(logged_in_user.id)).distinct().get(public_id = activity_id) # Gets The Activity (Only If The Viewer Is Allowed To See It)
+
+        except RecordedActivity.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": str(_("Aktivita nebola nájdená."))
+            }, status = 404)
+
+        try:
+            comment, parent_id = clean_activity_comment(activity, comment, parent_id) # Validates The Comment, Allow Comments, The Parent And The Nesting Level
+
+        except CommentValidationError:
+            return Response({
+                "success": False,
+                "message": str(_("Komentár nie je možné pridať."))
+            }, status = 400)
+
+        # Creates The New Comment
+        new_comment = RecordedActivityForum.objects.create(
+            activity = activity,
+            user = logged_in_user,
+            comment = comment,
+            parent_id = parent_id
+        )
+
+        return Response({
+            "success": True,
+
+            "comment": {
+                "id": new_comment.id,
+
+                "user": {
+                    "id": logged_in_user.id,
+                    "username": logged_in_user.username,
+                    "profile_picture_name": logged_in_user.profile_picture_name,
+
+                    "subscription": {
+                        "is_active": logged_in_user.subscription.is_active
+                    } if hasattr(logged_in_user, "subscription") and logged_in_user.subscription else None
+                },
+
+                "creation_time": new_comment.creation_time.isoformat(),
+                "level": new_comment.level
+            },
+
+            "message": str(_("Komentár pre aktivitu bol úspešne pridaný."))
+        }, status = 201)
+
+    except ValidationError as error:
+        return Response({
+            "success": False,
+            "message": str(error.message) # Returns The Error Message From Models
+        }, status = 400)
+
+    except Exception as error:
+        captureError(f"An error occurred while adding a comment.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri pridávaní komentáru došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def toggle_friends_activity_comment_like(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+        comment_id = request.data.get("comment_id", None) # Gets The Comment ID
+
+        try:
+            # Gets The Comment (Only On An Activity The Viewer Is Allowed To See)
+            comment = RecordedActivityForum.objects.get(
+                id = int(comment_id),
+                activity__in = RecordedActivity.objects.filter(visible_activities_q(logged_in_user.id))
+            )
+
+        except (RecordedActivityForum.DoesNotExist, TypeError, ValueError):
+            return Response({
+                "success": False,
+                "message": str(_("Komentár nebol nájdený."))
+            }, status = 404)
+
+        with transaction.atomic():
+            has_like = comment.likes_from_users.filter(id = logged_in_user.id).exists() # Checks If The User Has Already Liked The Comment
+
+            # Cancel Like
+            if has_like:
+                comment.likes_from_users.remove(logged_in_user) # Removes The User From Likes From Users In Comment
+                RecordedActivityForum.objects.filter(pk = comment.pk, likes__gt = 0).update(likes = F("likes") - 1) # Decreases The Likes Counter
+
+            # Like
+            else:
+                comment.likes_from_users.add(logged_in_user) # Adds The User To Likes From Users In Comment
+                RecordedActivityForum.objects.filter(pk = comment.pk).update(likes = F("likes") + 1) # Increases The Likes Counter
+
+        return Response({
+            "success": True,
+            "has_like": not has_like,
+            "message": str(_("Označenie páči sa mi to bolo úspešne odstránené.")) if has_like else str(_("Označenie páči sa mi to bolo úspešne pridané."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while changing a like.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri zmene označenia páči sa mi to došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def delete_friends_activity_comment(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+        comment_id = request.data.get("comment_id", None) # Gets The Comment ID
+
+        comments = RecordedActivityForum.objects.all() # Gets The Comments
+        if logged_in_user.role not in ("developer", "admin"): comments = comments.filter(user_id = logged_in_user.id) # Only The Author Can Delete (Or An Admin)
+
+        try:
+            comment = comments.get(id = int(comment_id)) # Gets The Comment
+
+        except (RecordedActivityForum.DoesNotExist, TypeError, ValueError):
+            return Response({
+                "success": False,
+                "message": str(_("Komentár nebol nájdený."))
+            }, status = 404)
+
+        comment.delete() # Deletes The Comment (With All Replies)
+
+        return Response({
+            "success": True,
+            "message": str(_("Komentár bol úspešne odstránený."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while deleting the comment from the activity.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri odstraňovaní komentáru došlo k chybe."))
         }, status = 500)
 
 ##############################
@@ -4140,6 +5000,59 @@ def copy_training_plan(request):
         return Response({
             "success": False, 
             "message": str(_("Pri kopírovaní tréningového plánu došlo k chybe."))
+        }, status = 500)
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def toggle_official_training_plan_save(request):
+    try:
+        logged_in_user = request.user # Gets The Logged In User
+
+        training_plan_key = (request.data.get("training_plan_key") or "").strip() # Gets The Training Plan Key
+
+        # If The Information Is Missing
+        if not training_plan_key:
+            return Response({
+                "success": False,
+                "message": str(_("Pre uloženie tréningového plánu do obľúbených chýbajú potrebné údaje."))
+            }, status = 400)
+
+        training_plan_exercises = list(OfficialTrainingPlan.objects.filter(training_plan_key = training_plan_key)) # Gets All Training Plan Exercises (Belonging To This Training Plan Key)
+
+        # If The Training Plan Wasn't Found
+        if not training_plan_exercises:
+            return Response({
+                "success": False,
+                "message": str(_("Tréningový plán sa nenašiel."))
+            }, status = 404)
+
+        is_already_saved = logged_in_user.saved_official_training_plans.filter(training_plan_key = training_plan_key).exists() # Checks If The User Already Saved This Training Plan
+
+        # Removes The Training Plan From Saved If Was Already Saved
+        if is_already_saved:
+            logged_in_user.saved_official_training_plans.remove(*training_plan_exercises) # Removes The Saved Training Plan
+
+            return Response({
+                "success": True,
+                "has_save": False,
+                "message": str(_("Tréningový plán bol odstránený z obľúbených."))
+            }, status = 200)
+
+        logged_in_user.saved_official_training_plans.add(*training_plan_exercises) # Adds The Training Plan To Saved
+
+        return Response({
+            "success": True,
+            "has_save": True,
+            "message": str(_("Tréningový plán bol uložený do obľúbených."))
+        }, status = 200)
+
+    except Exception as error:
+        captureError(f"An error occurred while toggling the official training plan save.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
+
+        return Response({
+            "success": False,
+            "message": str(_("Pri ukladaní tréningového plánu do obľúbených došlo k chybe."))
         }, status = 500)
 
 ################
@@ -4999,11 +5912,13 @@ def chat_messages_queryset(conversation_query, logged_in_user):
         "sender__subscription",
         "post",
         "article",
-        "reply_on__sender"
+        "reply_on__sender",
+        "poll"
     ).prefetch_related(
         "attachments",
         "voice_message",
-        "reply_on__attachments"
+        "reply_on__attachments",
+        "poll__options__votes"
     ).annotate(
         # Creates The Is Sender Column (True If The Logged In User Is The Sender)
         is_sender = Case(
@@ -5131,7 +6046,9 @@ def serialize_chat_message(one_chat):
             "visitors": one_chat.article.visitors,
             "creation_time": one_chat.article.creation_time,
             "average_rating": one_chat.average_rating
-        } if one_chat.article else None
+        } if one_chat.article else None,
+
+        "poll": serialize_poll(poll) if (poll := get_chat_poll(one_chat)) else None
     }
 
 # Function For Get One Page Of Messages (Returns None For An Invalid Page)
@@ -5165,7 +6082,7 @@ def build_chat_rooms_list(logged_in_user):
 
         for one_chat in Chat.objects.filter(
             id__in = [room.last_message_id for room in rooms if room.last_message_id]
-        ).select_related("sender").prefetch_related("attachments")
+        ).select_related("sender", "poll").prefetch_related("attachments")
     }
 
     # DMs Count Unread Messages By "is_read" (The Website Marks Them Too), Groups By The Member's Last Read Time
@@ -5224,7 +6141,7 @@ def build_chat_rooms_list(logged_in_user):
             "last_message": {
                 "id": last_message.id,
                 "message_type": last_message.message_type,
-                "content": last_message.content,
+                "content": poll_preview_text(last_message) if last_message.message_type == "poll" else last_message.content, # A Poll Reads "username: 📊 Question"
                 "has_attachments": len(last_message.attachments.all()) > 0,
                 "is_sender": last_message.sender_id == logged_in_user.id,
                 "sender": {"id": last_message.sender.id, "username": last_message.sender.username} if last_message.sender else None,

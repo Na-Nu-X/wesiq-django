@@ -115,11 +115,27 @@ def visible_posts_q(viewer_id):
 
     return public_q | Q(user_id = viewer_id) | Q(user_id__in = accepted_following_ids)
 
+def visible_activities_q(viewer_id):
+    """
+    Q filter for the shared activities (friends activity) a viewer is allowed to see:
+    the viewer's own activities and activities of authors the viewer follows (accepted). Activities are never public.
+    """
+    if not viewer_id:
+        return Q(pk__in = [])
+
+    accepted_following_ids = FollowRelation.objects.filter(
+        from_user_id = viewer_id,
+        status = "accepted"
+    ).values("to_user_id")
+
+    return Q(user_id = viewer_id) | Q(user_id__in = accepted_following_ids)
+
 ########################
 # Post Settings Fields #
 ########################
 
 EDITABLE_POST_SETTINGS = frozenset({"public_visibility", "allow_comments", "hide_likes"})
+EDITABLE_ACTIVITY_SETTINGS = frozenset({"allow_comments"})
 
 def parse_bool(value):
     """Strict boolean parsing for JSON/form values. Returns None if the value isn't a recognisable boolean."""
@@ -394,6 +410,37 @@ def clean_post_comment(post, comment, parent_id):
         raise CommentValidationError("invalid_parent")
 
     if not PostForum.objects.filter(id = parent_id, post = post).exclude(status = "hidden").exists():
+        raise CommentValidationError("invalid_parent")
+
+    return comment, parent_id
+
+MAX_COMMENT_LEVEL = 5 # Mirrors RecordedActivityForum.save (Top Level Comment Is 1)
+
+def clean_activity_comment(activity, comment, parent_id):
+    """
+    Validates a new shared activity comment. Returns (comment_text, parent_id).
+    The activity must allow comments and the parent comment (if any) must belong to the same activity and be shallower than MAX_COMMENT_LEVEL.
+    """
+    from .models import RecordedActivityForum
+
+    if not activity.allow_comments:
+        raise CommentValidationError("comments_disabled")
+
+    comment = str(comment or "").strip()
+
+    if not comment or len(comment) > MAX_COMMENT_LENGTH:
+        raise CommentValidationError("invalid_comment")
+
+    if parent_id in ("", None):
+        return comment, None
+
+    try:
+        parent_id = int(parent_id)
+
+    except (TypeError, ValueError):
+        raise CommentValidationError("invalid_parent")
+
+    if not RecordedActivityForum.objects.filter(id = parent_id, activity = activity, level__lt = MAX_COMMENT_LEVEL).exists():
         raise CommentValidationError("invalid_parent")
 
     return comment, parent_id
