@@ -788,7 +788,7 @@ def register(request):
             )
 
             if "logged_in_user_id" in request.session:
-                del request.session["logged_in_user_id"] # Deletes The Previous User ID
+                del request.session["logged_in_user_id"] # Deletes The Previous Logged In User ID
 
             # Sends The Mail
             sendMail(

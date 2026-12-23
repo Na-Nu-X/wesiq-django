@@ -1524,6 +1524,14 @@ msgstr "我确认我已年满 13 岁。"
 msgid "Pre registráciu musíte potvrdiť, že máte aspoň 13 rokov."
 msgstr "注册前，您必须确认您已年满 13 岁。"
 
+#: app/middleware.py app/views.py
+msgid "Niečo sa pokazilo"
+msgstr "出了点问题"
+
+#: app/middleware.py app/views.py
+msgid "Platnosť stránky vypršala. Obnovte stránku a skúste to znova."
+msgstr "页面已过期。请刷新页面后重试。"
+
 #~ msgid "Zadajte 6-miestny overovací kód"
 #~ msgstr "请输入6位数的验证码"
 

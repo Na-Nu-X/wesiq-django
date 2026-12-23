@@ -19,8 +19,9 @@ node_modules/
 
 # Environment Variables
 .env
+/.env.production
 
-# Collected Static Files (collectstatic)
+# Collected Static Files
 wesiq/staticfiles/
 
 # Logs

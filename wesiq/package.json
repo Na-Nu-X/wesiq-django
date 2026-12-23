@@ -9,11 +9,14 @@
   "version": "1.0.0",
   "main": "index.js",
   "devDependencies": {
+    "sass": "^1.109.0",
     "typescript": "^5.9.3"
   },
   "scripts": {
     "watch": "tsc -w -p app/static/app/ts/tsconfig.json & tsc -w -p static/ts/tsconfig.json",
-    "build": "tsc"
+    "build:ts": "tsc -p static/ts/tsconfig.json && tsc -p app/static/app/ts/tsconfig.json",
+    "build:css": "sass --no-source-map --style=compressed static/css:static/css app/static/app/css:app/static/app/css",
+    "build": "npm run build:ts && npm run build:css"
   },
   "author": "",
   "license": "ISC",

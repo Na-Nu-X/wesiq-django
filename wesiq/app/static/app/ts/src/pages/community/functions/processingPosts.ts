@@ -30,6 +30,7 @@ export function getUploadProgress(task_id:string, post_id:string, upload_progres
             // If The Response Isn't Success
             if(!full_upload_progress_response.ok) {
                 processing_post_report.textContent = gettext("Pri spracovávaní príspevku došlo k chybe!") // Shows The Error Message
+                return // Tries Again On The Next Tick (An Error Page Isn't JSON)
             }
 
             // Gets Upload Progress Response

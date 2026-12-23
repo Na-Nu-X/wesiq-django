@@ -5856,6 +5856,14 @@ msgstr "Написати..."
 msgid "Všetky práva vyhradené."
 msgstr "Всі права захищені."
 
+#: app/middleware.py app/views.py
+msgid "Niečo sa pokazilo"
+msgstr "Щось пішло не так"
+
+#: app/middleware.py app/views.py
+msgid "Platnosť stránky vypršala. Obnovte stránku a skúste to znova."
+msgstr "Термін дії сторінки минув. Оновіть сторінку та спробуйте ще раз."
+
 #~ msgid "PRÍSPEVKY"
 #~ msgstr "ПУБЛІКАЦІЇ"
 

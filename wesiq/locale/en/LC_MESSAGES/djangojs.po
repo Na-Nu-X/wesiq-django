@@ -735,6 +735,10 @@ msgstr "Show password"
 msgid "Zadajte váš e-mail"
 msgstr "Enter your email"
 
+#: app/static/app/ts/src/pages/community/functions/comments.ts
+msgid "Pri hľadaní komentárov došlo k chybe."
+msgstr "An error occurred while loading comments."
+
 #~ msgid "Vypnúť viditeľnosť len pre sledovateľov"
 #~ msgstr "Make visible to everyone"
 
