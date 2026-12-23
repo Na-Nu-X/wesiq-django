@@ -32,7 +32,7 @@ export async function loadComments(feed:HTMLDivElement, post_container:HTMLDivEl
 
         // If The Response Isn't Success
         if(!full_loaded_post_comments_response.ok) {
-            displayMessage("Pri hľadaní komentárov došlo k chybe.", "error") // Displays The Error Message
+            displayMessage(gettext("Pri hľadaní komentárov došlo k chybe."), "error") // Displays The Error Message
             return
         }
 
@@ -122,6 +122,6 @@ export async function loadComments(feed:HTMLDivElement, post_container:HTMLDivEl
     }
     
     catch {
-        displayMessage("Pri hľadaní komentárov došlo k chybe.", "error") // Displays The Error Message
+        displayMessage(gettext("Pri hľadaní komentárov došlo k chybe."), "error") // Displays The Error Message
     }
 }

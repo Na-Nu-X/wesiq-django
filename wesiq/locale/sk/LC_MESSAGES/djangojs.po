@@ -739,6 +739,10 @@ msgstr "Zobraziť heslo"
 msgid "Zadajte váš e-mail"
 msgstr "Zadajte váš e-mail"
 
+#: app/static/app/ts/src/pages/community/functions/comments.ts
+msgid "Pri hľadaní komentárov došlo k chybe."
+msgstr "Pri hľadaní komentárov došlo k chybe."
+
 #~ msgid "Vypnúť viditeľnosť len pre sledovateľov"
 #~ msgstr "Vypnúť viditeľnosť len pre sledovateľov"
 

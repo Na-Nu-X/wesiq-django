@@ -16,26 +16,26 @@ from .chat_rooms import GroupChatError, get_dm_partner, get_or_create_dm_room, r
 from django.db.models import Avg
 from django.utils import timezone as django_timezone
 
-MAX_MESSAGE_LENGTH = 250 # Mirrors Chat.content max_length
-MAX_EMOJI_LENGTH = 10 # Mirrors MessageReaction.emoji max_length
-MAX_ATTACHMENTS_PER_MESSAGE = 10
-REPLYABLE_ACTIONS = {"new", "send_attachment", "send_voice_message"} # Actions That Accept An Optional "reply_on" (Chat ID)
+MAX_MESSAGE_LENGTH = 250 # Defines The Maximum Message Length
+MAX_EMOJI_LENGTH = 10 # Defines The Maximum Emoji Length
+MAX_ATTACHMENTS_PER_MESSAGE = 10 # Defines The Maximum Attachments Per Message
+REPLYABLE_ACTIONS = {"new", "send_attachment", "send_voice_message"} # Defines The Replyable Actions
 
 # Function For Check The Origin Of A Cookie-Authenticated WebSocket (Cross-Site WebSocket Hijacking Protection)
 def is_same_site_origin(scope):
-    headers = dict(scope.get("headers", []))
-    origin = headers.get(b"origin")
+    headers = dict(scope.get("headers", [])) # Gets The Headers
+    origin = headers.get(b"origin") # Gets The Origin
 
     if not origin:
         return False
 
-    host = urlparse(origin.decode("latin1")).hostname or ""
+    host = urlparse(origin.decode("latin1")).hostname or "" # Gets The Host
     return validate_host(host, settings.ALLOWED_HOSTS)
 
 # Function For Get The JWT Token From The Query String (Native App)
 def get_query_token(scope):
-    query_params = parse_qs(scope.get("query_string", b"").decode("utf-8"))
-    token_list = query_params.get("token")
+    query_params = parse_qs(scope.get("query_string", b"").decode("utf-8")) # Gets The Query Params
+    token_list = query_params.get("token") # Gets The Token List
     return token_list[0] if token_list else None
 
 # Function For Get An Active User From The JWT Access Token (Native App)
@@ -48,6 +48,7 @@ def get_user_from_token(token_key):
     except Exception:
         return None
 
+# Function For Get The Clean Text
 def clean_text(value):
     if not isinstance(value, str):
         return None
@@ -474,9 +475,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
     # Function For Save A Message Into The Room (DMs Keep Filling The Receiver For The Website)
     def create_chat(self, **fields):
         new_chat = Chat.objects.create(
-            room = self.room, 
-            sender = self.sender, 
-            receiver = self.receiver, 
+            room = self.room,
+            sender = self.sender,
+            receiver = self.receiver,
             **fields
         )
 
@@ -784,28 +785,50 @@ class ChatConsumer(AsyncWebsocketConsumer):
         return serialize_poll(get_poll_with_votes(poll.id))
 
 class NotificationConsumer(AsyncWebsocketConsumer):
+    @database_sync_to_async
+    def get_logged_in_user(self):
+        try:
+            session = self.scope.get("session", {}) # Gets The Session
+            logged_in_user_id = session.get("logged_in_user_id") # Gets The Logged In User ID
+
+            # Falls Back To Django Authentication Only When Custom Session ID Is Missing
+            if not logged_in_user_id:
+                scope_user = self.scope.get("user")
+
+                if scope_user and scope_user.is_authenticated:
+                    logged_in_user_id = scope_user.pk
+
+            # Only Returns An Active Account
+            if logged_in_user_id:
+                return Users.objects.filter(
+                    id=logged_in_user_id,
+                    account_status="OK"
+                ).first()
+
+        except Exception:
+            return None
+
+        return None
+
     # Function For Connect
     async def connect(self):
         self.user = None
 
-        # Cookie (Session) Auth Is Only Accepted From Our Own Origin (Cross-Site WebSocket Hijacking Protection)
+        # Cookie (Session) Auth Is Only Accepted From Our Own Origin
         if is_same_site_origin(self.scope):
-            self.user = self.scope.get("user") # Gets The User
+            self.user = await self.get_logged_in_user()
 
-        # Gets The User (Logged In User) From The JWT Token (Native App)
         if not self.user or not self.user.is_authenticated:
-            token = get_query_token(self.scope) # Gets The JWT Token (Native App)
+            token = get_query_token(self.scope) # Gets The User From The JWT Token (Native App)
 
             if token:
-                self.user = await get_user_from_token(token) # Gets The User (Logged In User) From The JWT Token (Native App)
+                self.user = await get_user_from_token(token) # Gets The User From The JWT Token (Native App)
 
-        # Closes The Connection
         if not self.user or not self.user.is_authenticated:
-            await self.close()
+            await self.close() # Closes The Connection
             return
 
-        self.user_group_name = f"user_{self.user.id}_notifications" # Creates The User Group Name
-
+        self.user_group_name = f"user_{self.user.id}_notifications" # Sets The User Group Name
 
         # Adds The Group
         await self.channel_layer.group_add(

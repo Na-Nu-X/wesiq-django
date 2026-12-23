@@ -2,7 +2,7 @@ from django.shortcuts import get_object_or_404, render
 from django.http import HttpResponseRedirect, HttpResponse
 from django.urls import reverse
 from .forms import contactForm, reviewForm, loginForm, passwordResetForm, registrationForm, editAccountForm, writeArticleForm, writeCommentForm, uploadPostForm, bioLinksForm
-from app.models import Users, FollowRelation, SpecialBadges, UserDailyOfficialTasks, Reviews, ReviewReport, Articles, ArticleRating, ArticleForum, ArticleForumReport, Activity, TrainingPlan, Exercises, OfficialTasks, CustomTasks, Transactions, Post, PostMedia, SeenPost, VideoView, PostForum, PostReport, PostForumReport, BioLinks, UsersReport, Chat, Subscription, ContactMessage
+from app.models import Users, FollowRelation, SpecialBadges, UserDailyOfficialTasks, Reviews, ReviewReport, Articles, ArticleRating, ArticleForum, ArticleForumReport, Activity, TrainingPlan, Exercises, OfficialTasks, CustomTasks, Transactions, Post, PostMedia, SeenPost, VideoView, PostForum, PostReport, PostForumReport, BioLinks, UsersReport, Chat, ChatRoom, Subscription, ContactMessage
 from django.contrib.auth import logout
 from pathlib import Path
 from django.core.files.storage import FileSystemStorage
@@ -28,6 +28,7 @@ from django.shortcuts import redirect
 from django.core.cache import cache
 import stripe
 from django.views.decorators.csrf import csrf_exempt
+from django.views.csrf import csrf_failure
 import string
 from django.views.decorators.http import require_POST
 from django.contrib.gis.geos import Point
@@ -61,7 +62,7 @@ from django.core.files.base import ContentFile
 from django.http import Http404
 
 stripe.api_key = settings.STRIPE_SECRET_KEY
- 
+
 #############
 # Functions #
 #############
@@ -79,7 +80,7 @@ def load_profanities():
 
     for filename in os.listdir(profanities_directory):
         file_path = profanities_directory / filename # Gets The File Path
-        
+
         if file_path.is_file():
             try:
                 with open(file_path, "r", encoding = "utf-8") as file:
@@ -147,7 +148,7 @@ def getClientLocation(ip):
         city = data.get("city", "Neznáme.")
 
         return f"{country}, {city}"
-    
+
     except requests.exceptions.RequestException:
         return _("Služba je nedostupná.")
 
@@ -195,11 +196,11 @@ def sendPasswordResetMail(user, language):
     return code
 
 def sendMail(
-    user, 
-    subject, 
-    text_content, 
-    html_content, 
-    html_content_end, 
+    user,
+    subject,
+    text_content,
+    html_content,
+    html_content_end,
     html_content_middle = "",
     language = None # The Greeting And Frame Language (The Account's Language By Default)
 ):
@@ -230,7 +231,7 @@ def changeLanguage(request):
 
     if language_code:
         target_url = translate_url(next_url, language_code) # Gets The Target URL
-        
+
         if target_url != next_url:
             response = HttpResponseRedirect(target_url) # Adds The Target URL To The Response
 
@@ -241,7 +242,7 @@ def changeLanguage(request):
 
         if logged_in_user_id:
             Users.objects.filter(id = logged_in_user_id).update(language = language_code) # Updates The Language
-        
+
     return response # Returns The Response
 
 ##########
@@ -297,14 +298,14 @@ def createPaymentIntent(request):
             captureError(f"An error occurred while processing the payment.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Pri spracovávaní platby došlo k chybe.")
             }, status = 500)
-            
+
     captureError(f"Payment can only be made using the POST method.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
     return JsonResponse({
-        "success": False, 
+        "success": False,
         "message": _("Platba sa dá uskutočniť len pomocou POST metódy.")
     }, status = 405)
 
@@ -333,7 +334,7 @@ def createSubscriptionIntent(request):
 
                 if not selected_price_id:
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Zvolený neplatný plán predplatného.")
                     }, status = 400)
 
@@ -349,7 +350,7 @@ def createSubscriptionIntent(request):
                     ],
 
                     mode = "subscription",
-                    
+
                     success_url = request.build_absolute_uri(reverse("success_subscription_url")),
                     cancel_url = request.build_absolute_uri(reverse("homepage_url")),
 
@@ -367,21 +368,21 @@ def createSubscriptionIntent(request):
                 captureError(f"An error occurred while processing the payment.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Pri spracovávaní platby došlo k chybe.")
                 }, status = 400)
-                
+
         captureError(f"Payment can only be made using the POST method.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Platba sa dá uskutočniť len pomocou POST metódy.")
         }, status = 405)
 
     captureError(f"Subscription can only be made when user is logged in.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
     return JsonResponse({
-        "success": False, 
+        "success": False,
         "message": _("Platbu nie je možné vykonať bez prihlásenia.")
     }, status = 401)
 
@@ -448,12 +449,12 @@ def stripeWebhook(request):
                     status = "succeeded",
                     title = "Subscription"
                 )
-                
+
             except Exception as error:
                 captureError(f"An error occurred while activating the subscription.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Pri aktivácii predplatného došlo k chybe.")
                 }, status = 500)
 
@@ -478,6 +479,18 @@ def stripeWebhook(request):
 
 def privacyPolicyView(request):
     return render(request, "app/privacy_policy.html")
+
+# CSRF Failure View
+def csrfFailureView(request, reason = ""):
+    captureError(f"CSRF verification failed.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Reason: {reason}\n") # Captures The Error (E.g. A Missing CSRF_TRUSTED_ORIGINS Entry Behind An HTTPS Proxy)
+
+    if request.headers.get("X-Requested-Action") or "application/json" in request.headers.get("Accept", ""):
+        return JsonResponse({
+            "success": False,
+            "message": _("Platnosť stránky vypršala. Obnovte stránku a skúste to znova.")
+        }, status = 403)
+
+    return csrf_failure(request, reason = reason)
 
 @require_POST
 def reportReview(request):
@@ -513,12 +526,12 @@ def reportReview(request):
                 Reviews.objects.filter(id = review.review_id).update(**update_review) # Updates The Review
 
             return JsonResponse({
-                "success": True, 
+                "success": True,
                 "message": _("Nahlásenie bolo úspešne odoslané.")
             }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Nahlásenie nie je možné odoslať bez prihlásenia.")
         }, status = 401)
 
@@ -526,7 +539,7 @@ def reportReview(request):
         captureError(f"An error occurred while submitting the report.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri odosielaní nahlásenia došlo k chybe.")
         }, status = 500)
 
@@ -542,11 +555,11 @@ def deleteReview(request):
 
             # Gets The Review
             review = get_object_or_404(
-                Reviews, 
+                Reviews,
                 id = review_id
             ) if logged_in_user.role == "developer" or logged_in_user.role == "admin" else get_object_or_404(
                 Reviews,
-                id = review_id, 
+                id = review_id,
                 user_id = logged_in_user_id
             )
 
@@ -554,17 +567,17 @@ def deleteReview(request):
                 review.delete() # Deletes The Review
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Recenzia bola úspešne odstránená.")
                 }, status = 200)
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Recenziu sa nepodarilo odstrániť.")
             }, status = 400)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Recenziu nie je možné odstrániť bez prihlásenia.")
         }, status = 401)
 
@@ -572,7 +585,7 @@ def deleteReview(request):
         captureError(f"An error occurred while deleting the review.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri odstraňovaní recenzie došlo k chybe.")
         }, status = 500)
 
@@ -592,12 +605,12 @@ def markPostAsSeen(request):
             )
 
             return JsonResponse({
-                "success": True, 
+                "success": True,
                 "message": _('Príspevok bol úspešne označený za "už videný".')
             }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _('Príspevok nie je možné označiť za "už videný" bez prihlásenia.')
         }, status = 401)
 
@@ -605,7 +618,7 @@ def markPostAsSeen(request):
         captureError(f"An error occurred while marking the post as seen.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _('Pri označovaní príspevku za "už videný" došlo k chybe.')
         }, status = 500)
 
@@ -622,7 +635,7 @@ def toggleFollow(request):
 
             # Gets The Follow Relation
             follow_relation = FollowRelation.objects.filter(
-                from_user = logged_in_user, 
+                from_user = logged_in_user,
                 to_user = user_to_follow
             ).first()
 
@@ -638,7 +651,7 @@ def toggleFollow(request):
                 )
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Žiadosť o sledovanie bola odoslaná.") if status == "pending" else _("Sledovanie bolo úspešne pridané.")
                 }, status = 200)
 
@@ -647,12 +660,12 @@ def toggleFollow(request):
                 follow_relation.delete() # Removes The Relation Between 2 Users
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Žiadosť o sledovanie bola zrušená.") if follow_relation.status == "pending" else _("Sledovanie bolo úspešne odstránené.")
                 }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Sledovanie nie je možné zmeniť bez prihlásenia.")
         }, status = 401)
 
@@ -660,7 +673,7 @@ def toggleFollow(request):
         captureError(f"An error occurred while changing the follow.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri zmene sledovania došlo k chybe.")
         }, status = 500)
 
@@ -683,7 +696,7 @@ def togglePostLike(request):
                 Post.objects.filter(public_id = post_id).update(likes = F("likes") + 1) # Increases And Updates The Likes Counter
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Označenie páči sa mi to bolo úspešne pridané.")
                 }, status = 200)
 
@@ -691,14 +704,14 @@ def togglePostLike(request):
             else:
                 post.likes_from_users.remove(logged_in_user) # Removes The User From Likes From Users In Post
                 Post.objects.filter(public_id = post_id).update(likes = F("likes") - 1) # Decreases And Updates The Likes Counter
-                
+
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Označenie páči sa mi to bolo úspešne odstránené.")
                 }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Označenie páči sa mi to nie je možné zmeniť bez prihlásenia.")
         }, status = 401)
 
@@ -706,7 +719,7 @@ def togglePostLike(request):
         captureError(f"An error occurred while changing a like.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri zmene označenia páči sa mi to došlo k chybe.")
         }, status = 500)
 
@@ -742,12 +755,12 @@ def reportPost(request):
                         post.save(update_fields = ["status"]) # Saves The Updated Post
 
             return JsonResponse({
-                "success": True, 
+                "success": True,
                 "message": _("Nahlásenie bolo úspešne odoslané.")
             }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Nahlásenie nie je možné odoslať bez prihlásenia.")
         }, status = 401)
 
@@ -755,7 +768,7 @@ def reportPost(request):
         captureError(f"An error occurred while submitting the report.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri odosielaní nahlásenia došlo k chybe.")
         }, status = 500)
 
@@ -785,17 +798,17 @@ def editPostSettings(request):
                 post.save(update_fields = [setting]) # Saves Only The Updated Setting
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Príspevok bol úspešne upravený.")
                 }, status = 200)
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Príspevok sa nepodarilo upraviť.")
             }, status = 400)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Príspevok nie je možné upraviť bez prihlásenia.")
         }, status = 401)
 
@@ -803,7 +816,7 @@ def editPostSettings(request):
         captureError(f"An error occurred while editing the post.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri úprave príspevku došlo k chybe.")
         }, status = 500)
 
@@ -825,7 +838,7 @@ def deletePost(request):
             ) if logged_in_user.role == "developer" or logged_in_user.role == "admin" else Post.objects.prefetch_related(
                 "media"
             ).get(
-                public_id = post_id, 
+                public_id = post_id,
                 user_id = logged_in_user_id
             )
 
@@ -856,17 +869,17 @@ def deletePost(request):
                 post.delete() # Deletes The Post
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Príspevok bol úspešne odstránený.")
                 }, status = 200)
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Príspevok sa nepodarilo odstrániť.")
             }, status = 400)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Príspevok nie je možné odstrániť bez prihlásenia.")
         }, status = 401)
 
@@ -874,7 +887,7 @@ def deletePost(request):
         captureError(f"An error occurred while deleting the post.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri odstraňovaní príspevku došlo k chybe.")
         }, status = 500)
 
@@ -896,21 +909,21 @@ def togglePostSave(request):
                 logged_in_user.saved_posts.add(post) # Adds The Post To The User's Saved Posts
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Príspevok bol úspešne uložený.")
                 }, status = 200)
 
             # Unsave
             else:
                 logged_in_user.saved_posts.remove(post) # Removes The Post From The User's Saved Posts
-                
+
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Príspevok bol odstránený zo zoznamu uložených.")
                 }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Príspevok nie je možné uložiť bez prihlásenia.")
         }, status = 401)
 
@@ -918,7 +931,7 @@ def togglePostSave(request):
         captureError(f"An error occurred while changing a save.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri zmene uloženia príspevku došlo k chybe.")
         }, status = 500)
 
@@ -956,12 +969,12 @@ def reportPostComment(request):
                         comment.save(update_fields = ["status"]) # Saves The Comment
 
             return JsonResponse({
-                "success": True, 
+                "success": True,
                 "message": _("Nahlásenie bolo úspešne odoslané.")
             }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Nahlásenie nie je možné odoslať bez prihlásenia.")
         }, status = 401)
 
@@ -969,7 +982,7 @@ def reportPostComment(request):
         captureError(f"An error occurred while submitting the report.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri odosielaní nahlásenia došlo k chybe.")
         }, status = 500)
 
@@ -985,11 +998,11 @@ def deletePostComment(request):
 
             # Gets The Comment
             comment = get_object_or_404(
-                PostForum, 
+                PostForum,
                 id = comment_id
             ) if logged_in_user.role == "developer" or logged_in_user.role == "admin" else get_object_or_404(
                 PostForum,
-                id = comment_id, 
+                id = comment_id,
                 user_id = logged_in_user_id
             )
 
@@ -997,17 +1010,17 @@ def deletePostComment(request):
                 comment.delete() # Deletes The Comment
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Komentár bol úspešne odstránený.")
                 }, status = 200)
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Komentár sa nepodarilo odstrániť.")
             }, status = 400)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Komentár nie je možné odstrániť bez prihlásenia.")
         }, status = 401)
 
@@ -1015,7 +1028,7 @@ def deletePostComment(request):
         captureError(f"An error occurred while deleting the comment from the post.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri odstraňovaní komentáru došlo k chybe.")
         }, status = 500)
 
@@ -1073,24 +1086,24 @@ def addComment(request):
             }
 
             return JsonResponse({
-                "success": True, 
-                
+                "success": True,
+
                 "logged_in_user": {
                     "logged_in_user_id": logged_in_user_id
-                }, 
+                },
 
-                "comment": comment_data, 
+                "comment": comment_data,
                 "message": _("Komentár pre príspevok bol úspešne pridaný.")
             }, status = 201)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Komentár nie je možné pridať bez prihlásenia.")
         }, status = 401)
 
     except ValidationError as error:
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": str(error.message) # Returns The Error Message From Models
         }, status = 500)
 
@@ -1098,7 +1111,7 @@ def addComment(request):
         captureError(f"An error occurred while adding a comment.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri pridávaní komentáru došlo k chybe.")
         }, status = 500)
 
@@ -1121,7 +1134,7 @@ def togglePostCommentLike(request):
                 comment.save() # Updates The Comment
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Označenie páči sa mi to bolo úspešne pridané.")
                 }, status = 200)
 
@@ -1130,14 +1143,14 @@ def togglePostCommentLike(request):
                 comment.likes_from_users.remove(logged_in_user) # Removes The User To Likes From Users In Comment
                 comment.likes = F("likes") - 1 # Decreases The Likes Counter
                 comment.save() # Updates The Comment
-                
+
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Označenie páči sa mi to bolo úspešne odstránené.")
                 }, status = 200)
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Označenie páči sa mi to nie je možné zmeniť bez prihlásenia.")
         }, status = 401)
 
@@ -1145,7 +1158,7 @@ def togglePostCommentLike(request):
         captureError(f"An error occurred while changing a like.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
+            "success": False,
             "message": _("Pri zmene označenia páči sa mi to došlo k chybe.")
         }, status = 500)
 
@@ -1156,7 +1169,7 @@ def homepageView(request):
     # Login Form
     if request.method == "POST" and request.POST.get("login_form_submit"):
         was_limited = get_usage(request, key = "ip", rate = "3/m", method = "POST", increment = True, group = "homepage_login") # Gets The Information If The User Was Limited
-        
+
         # If The Limit Was Exceeded
         if was_limited and was_limited["should_limit"]:
             messages.add_message(request, messages.ERROR, _("Príliš veľa pokusov!\nSkúste to opäť za minútu.")) # Sets The Message
@@ -1201,12 +1214,12 @@ def homepageView(request):
                     return HttpResponseRedirect(reverse("homepage_url")) # Redirects To The Homepage
 
                 # Wrong Password
-                else: 
+                else:
                     messages.add_message(request, messages.ERROR, _("Nesprávne prihlasovacie údaje")) # Sets The Message
                     captureError(f"Incorrect login credentials (wrong password).\n\t- URL: {request.build_absolute_uri()}\n\t- Identifier: {identifier},\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
             # Wrong Identifier
-            except Users.DoesNotExist as error: 
+            except Users.DoesNotExist as error:
                 messages.add_message(request, messages.ERROR, _("Nesprávne prihlasovacie údaje")) # Sets The Message
                 captureError(f"Incorrect login credentials (unregistered username or e-mail address).\n\t- URL: {request.build_absolute_uri()}\n\t- Identifier: {identifier},\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
@@ -1221,7 +1234,7 @@ def homepageView(request):
     # Account Verification
     if request.GET.get("verification-code") and request.GET.get("id"):
         if Users.objects.filter(
-            Q(id = request.GET.get("id")) & 
+            Q(id = request.GET.get("id")) &
             Q(verification_code = request.GET.get("verification-code")
         )).exclude(
             verification_code__isnull = True
@@ -1231,7 +1244,7 @@ def homepageView(request):
                 Q(id = request.GET.get("id")) &
                 Q(verification_code = request.GET.get("verification-code"))
             )
-            
+
             request.session["logged_in_user_id"] = user.id # Stores The Logged In User ID To The Session Storage
 
             user.verification_code = None
@@ -1270,7 +1283,7 @@ def homepageView(request):
 
         else:
             return redirect(request.path) # Redirects To The Current Page
-    
+
     # Registration Form
     if request.method == "POST" and request.POST.get("registration_form_submit"):
         recaptcha_response = request.POST.get("g-recaptcha-response") # Gets The reCaptcha Response
@@ -1332,7 +1345,7 @@ def homepageView(request):
                             verification_code = verification_code
                         )
 
-                       
+
                         if logged_in_user: del request.session["logged_in_user_id"] # Deletes The Previous Logged In User ID Session If The User Was Logged In
 
                         messages.add_message(request, messages.SUCCESS, _("Potvrdte vašu e-mailovú adresu\n%(email_address)s") % {"email_address": registration_form.cleaned_data["email_address"]}) # Sets The Message
@@ -1386,7 +1399,7 @@ def homepageView(request):
                     message = contact_form.cleaned_data["message"] # Gets The Message
 
                     subject_text = _("Otázka") # Stores The Subject Text
-                    
+
                     if subject == "question": subject_text = _("Otázka") # Sets The Subject Text
                     elif subject == "account_issue": subject_text = _("Problém s účtom") # Sets The Subject Text
                     elif subject == "bug": subject_text = _("Nahlásenie chyby") # Sets The Subject Text
@@ -1438,13 +1451,13 @@ def homepageView(request):
                 except Exception as error:
                     messages.add_message(request, messages.ERROR, _("Pri odosielaní správy došlo k chybe")) # Sets The Message
                     captureError(f"An error occurred while sending the message.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
-            
+
             else:
                 messages.add_message(request, messages.ERROR, _("Správu sa nepodarilo odoslať")) # Sets The Message
                 captureError(f"The message could not be sent.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
         return HttpResponseRedirect(reverse("homepage_url")) # Redirects To The Homepage
-            
+
     reviews = cache.get("cached_reviews") # Gets Cached Reviews
 
     # Reviews Fallback (If The Cache Is Clear)
@@ -1480,11 +1493,15 @@ def homepageView(request):
     sort = request.GET.get("sort", "latest").lower() # Gets The Sort Filter
     rating = request.GET.get("rating", "all") # Gets The Rating Filter
 
+    # Unknown Rating Filters (E.g. "?rating=abc") Fall Back To All Ratings Instead Of Crashing On int()
+    if rating not in ("1", "2", "3", "4", "5"):
+        rating = "all"
+
     if sort == "latest":
         if rating == "all":
             # Sorts The Reviews
             reviews = sorted(
-                reviews, 
+                reviews,
                 key = lambda one_review: one_review.creation_time,
                 reverse = True
             )
@@ -1492,8 +1509,8 @@ def homepageView(request):
         else:
             # Sorts The Reviews
             reviews = sorted(
-                [one_review for one_review in reviews if one_review.rating == int(rating)], 
-                key = lambda one_review: one_review.creation_time, 
+                [one_review for one_review in reviews if one_review.rating == int(rating)],
+                key = lambda one_review: one_review.creation_time,
                 reverse = True
             )
 
@@ -1503,15 +1520,15 @@ def homepageView(request):
         if rating == "all":
             # Sorts The Reviews
             reviews = sorted(
-                reviews, 
+                reviews,
                 key = lambda one_review: one_review.creation_time
             )
 
         else:
             # Sorts The Reviews
             reviews = sorted(
-                [one_review for one_review in reviews if one_review.rating == int(rating)], 
-                key = lambda one_review: one_review.creation_time, 
+                [one_review for one_review in reviews if one_review.rating == int(rating)],
+                key = lambda one_review: one_review.creation_time,
             )
 
             found_reviews = len(reviews) # Updates The Amount Of Found Reviews
@@ -1520,7 +1537,7 @@ def homepageView(request):
         if rating == "all":
             # Sorts The Reviews
             reviews = sorted(
-                reviews, 
+                reviews,
                 key = lambda one_review: one_review.rating,
                 reverse = True
             )
@@ -1528,8 +1545,8 @@ def homepageView(request):
         else:
             # Sorts The Reviews
             reviews = sorted(
-                [one_review for one_review in reviews if one_review.rating == int(rating)], 
-                key = lambda one_review: one_review.rating, 
+                [one_review for one_review in reviews if one_review.rating == int(rating)],
+                key = lambda one_review: one_review.rating,
                 reverse = True
             )
 
@@ -1539,14 +1556,14 @@ def homepageView(request):
         if rating == "all":
             # Sorts The Reviews
             reviews = sorted(
-                reviews, 
+                reviews,
                 key = lambda one_review: one_review.rating
             )
 
         else:
             # Sorts The Reviews
             reviews = sorted(
-                [one_review for one_review in reviews if one_review.rating == int(rating)], 
+                [one_review for one_review in reviews if one_review.rating == int(rating)],
                 key = lambda one_review: one_review.rating
             )
 
@@ -1557,8 +1574,8 @@ def homepageView(request):
 
     # Load Reviews
     if request.headers.get("X-Requested-Action") == "load-reviews":
-        reviews_html = render_to_string("partials/reviews.html", {"reviews": page_reviews.object_list, "role": logged_in_user.role}, request = request) # Generates HTML For Reviews
-        
+        reviews_html = render_to_string("partials/reviews.html", {"reviews": page_reviews.object_list, "role": logged_in_user.role if logged_in_user else None}, request = request) # Generates HTML For Reviews
+
         return JsonResponse({
             "success": True,
             "has_next": page_reviews.has_next(),
@@ -1597,7 +1614,7 @@ def homepageView(request):
                     captureError(f"Verification by reCAPTCHA failed.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
                     return HttpResponseRedirect(reverse("homepage_url")) # Redirects To The Homepage
-                
+
                 else:
                     review_form = reviewForm(request.POST) # Gets The Review Form
 
@@ -1626,7 +1643,7 @@ def homepageView(request):
                         except Exception as error:
                             messages.add_message(request, messages.ERROR, _("Pri spracovaní hodnotenia došlo k chybe")) # Sets The Message
                             captureError(f"An error occurred while processing the review.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
-                    
+
                     else:
                         messages.add_message(request, messages.ERROR, _("Hodnotenie sa nepodarilo uverejniť")) # Sets The Message
                         captureError(f"Review could not be published.\n\t- URL: {request.build_absolute_uri()}\n\t- User ID: {logged_in_user_id},\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
@@ -1636,7 +1653,7 @@ def homepageView(request):
             # Cancel Subscription Form
             if request.POST.get("cancel_subscription_submit"):
                 subscription = getattr(logged_in_user, "subscription", None) # Gets The Current Subscription
-                
+
                 # Google Play / App Store Subscriptions Can Only Be Cancelled In The Store
                 if subscription and subscription.is_active and subscription.store in ("play_store", "app_store"):
                     messages.add_message(request, messages.ERROR, _("Predplatné z Google Play alebo App Store zrušíte v nastaveniach obchodu.")) # Sets The Message
@@ -1655,9 +1672,9 @@ def homepageView(request):
                         ).update(
                             is_cancelled = True
                         )
-                        
+
                         messages.add_message(request, messages.SUCCESS, _("Predplatné bude ukončené po skončení")) # Sets The Message
-                    
+
                     except Exception as error:
                         messages.add_message(request, messages.ERROR, _("Predplatné sa nepodarilo zrušiť")) # Sets The Message
                         captureError(f"The subscription could not be cancelled.\n\t- URL: {request.build_absolute_uri()}\n\t- User ID: {logged_in_user_id},\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
@@ -1675,12 +1692,12 @@ def homepageView(request):
                         review.save(update_fields = ["status"]) # Saves The Updated Review
 
                         return JsonResponse({
-                            "success": True, 
+                            "success": True,
                             "message": _("Recenzia bola úspešne schválená správcom.")
                         }, status = 200)
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Recenziu môže schváliť len správca.")
                     }, status = 401)
 
@@ -1688,7 +1705,7 @@ def homepageView(request):
                     captureError(f"An error occurred while approving the review.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri pokuse o schválenie recenzie došlo k chybe.")
                     }, status = 500)
 
@@ -1704,12 +1721,12 @@ def homepageView(request):
                         review.save(update_fields = ["status", "rejection_time"]) # Saves The Updated Review
 
                         return JsonResponse({
-                            "success": True, 
+                            "success": True,
                             "message": _("Recenzia bola zamietnutá správcom.")
                         }, status = 200)
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Recenziu môže zamietnuť len správca.")
                     }, status = 401)
 
@@ -1717,7 +1734,7 @@ def homepageView(request):
                     captureError(f"An error occurred while rejecting the review.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri pokuse o zamietnutie recenzie došlo k chybe.")
                     }, status = 500)
 
@@ -1765,7 +1782,7 @@ def homepageView(request):
             "my_review": my_review,
             "publishable_key": settings.STRIPE_PUBLISHABLE_KEY
         })
-    
+
     else:
         # Write Review Form
         if request.method == "POST" and request.POST.get("write_review_form_submit"):
@@ -1836,10 +1853,10 @@ def loginView(request):
                     return HttpResponseRedirect(reverse("homepage_url")) # Redirects To The Homepage
 
                 # Wrong Password
-                else: 
+                else:
                     messages.add_message(request, messages.ERROR, _("Nesprávne prihlasovacie údaje")) # Sets The Message
                     captureError(f"Incorrect login credentials (wrong password).\n\t- URL: {request.build_absolute_uri()}\n\t- Identifier: {identifier},\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
-            
+
             # Wrong Identifier
             except Users.DoesNotExist as e:
                 messages.add_message(request, messages.ERROR, _("Nesprávne prihlasovacie údaje")) # Sets The Message
@@ -1856,7 +1873,7 @@ def loginView(request):
     # Password Reset
     if request.GET.get("password-reset"):
         email_address = request.COOKIES.get("email_address") # Gets The E-mail Address
-        
+
         if Users.objects.filter(email_address = email_address).exists():
             user = Users.objects.get(email_address = email_address) # Gets The User
 
@@ -1898,9 +1915,9 @@ def passwordResetView(request):
             password_reset_code = request.POST.get("password_reset_code") # Gets The Password Reset Code
 
             # Validates The Password Reset Form
-            if password_reset_form.is_valid(): 
+            if password_reset_form.is_valid():
                 new_password = password_reset_form.cleaned_data["new_password"] # Gets The New Password
-                
+
                 try:
                     user = Users.objects.filter(email_address__iexact = request.COOKIES.get("email_address")).order_by("id").first() # Gets The User
 
@@ -1934,14 +1951,14 @@ def passwordResetView(request):
                 except Exception as error:
                     messages.add_message(request, messages.ERROR, _("Pri spracovaní žiadosti o zmenu hesla došlo k chybe")) # Sets The Message
                     captureError(f"An error occurred while processing the password reset request.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
-            
+
             else:
                 messages.add_message(request, messages.ERROR, _("Overenie zlyhalo")) # Sets The Message
                 captureError(f"Verification failed.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
         if request.GET.get("password-reset"):
             email_address = request.COOKIES.get("email_address") # Gets The E-mail Address
-            
+
             user = Users.objects.filter(email_address__iexact = email_address).order_by("id").first() if email_address else None # Gets The User
             code = sendPasswordResetMail(user, translation.get_language()) if user else None # Issues The Code And Sends It In The Language Of The Page (None While The Cooldown Is Active)
 
@@ -2002,7 +2019,7 @@ def logoutView(request):
         logout(request)
         messages.add_message(request, messages.ERROR, _("Boli ste odhlásený")) # Sets The Message
 
-        return HttpResponseRedirect(reverse("homepage_url")) # Redirects To The Homepage
+    return HttpResponseRedirect(reverse("homepage_url")) # Redirects To The Homepage
 
 def deleteAccountView(request):
     logged_in_user_id = request.session.get("logged_in_user_id") # Gets The Logged In User ID
@@ -2022,7 +2039,7 @@ def deleteAccountView(request):
 
 def registrationView(request):
     logged_in_user_id = request.session.get("logged_in_user_id") # Gets The Logged In User ID
-    
+
     if request.method == "POST":
         recaptcha_response = request.POST.get("g-recaptcha-response") # Gets The reCaptcha Response
 
@@ -2123,7 +2140,7 @@ def registrationView(request):
     return render(request, "app/registration.html", {
         "registration_form": registrationForm
     })
-    
+
 def editReviewView(request):
     logged_in_user_id = request.session.get("logged_in_user_id") # Gets The Logged In User ID
 
@@ -2146,23 +2163,23 @@ def editReviewView(request):
                             review.last_edit = timezone.now() # Sets The Last Edit Time
 
                         review.save() # Saves The Updated Review
-                        
+
                         messages.add_message(request, messages.SUCCESS, _("Zmeny boli uložené")) # Sets The Message
                         return HttpResponseRedirect(reverse("homepage_url")) # Redirects To The Homepage
 
                     except Exception as error:
                         messages.add_message(request, messages.ERROR, _("Pri úprave hodnotenia došlo k chybe")) # Sets The Message
                         captureError(f"An error occurred while editing the review.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
-                
+
                 else:
                     messages.add_message(request, messages.ERROR, _("Zmeny sa nepodarilo vykonať")) # Sets The Message
                     captureError(f"Changes could not be made while editing review.\n\t- URL: {request.build_absolute_uri()}\n\t- User ID: {logged_in_user_id},\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
 
                 return HttpResponseRedirect(reverse("edit_review_url")) # Redirects To The Edit Review Page
-            
+
             else:
                 messages.add_message(request, messages.ERROR, _("Ďalšie úpravy budú možné %(next_edit_time)s") % {"next_edit_time": (review.last_edit + timedelta(days = 30)).strftime('%d.%m. %Y')}) # Sets The Message
-        
+
         # Fills Out The Review Form
         filled_review_form = reviewForm(initial = {
             "rating": review.rating,
@@ -2176,11 +2193,11 @@ def editReviewView(request):
                 "username": logged_in_user.username,
                 "profile_picture_name": logged_in_user.profile_picture_name
             },
-            
+
             "review_form": filled_review_form,
             "review": review
         })
-    
+
     return render(request, "app/edit_review.html")
 
 def blogView(request):
@@ -2193,7 +2210,7 @@ def blogView(request):
             Articles.objects.all().annotate(
                 average_rating = Avg("articlerating__rating"),
             ).order_by(
-                F("html_filename").desc(nulls_last = True), 
+                F("html_filename").desc(nulls_last = True),
                 "-creation_time"
             )
         )
@@ -2210,7 +2227,7 @@ def blogView(request):
         if category == "all":
             # Sorts The Articles
             articles = sorted(
-                articles, 
+                articles,
                 key = lambda one_article: one_article.creation_time,
                 reverse = True
             )
@@ -2218,7 +2235,7 @@ def blogView(request):
         else:
             # Filters The Articles
             filtered_articles = [
-                one_article for one_article in articles 
+                one_article for one_article in articles
                 if category in one_article.categories
             ]
 
@@ -2233,7 +2250,7 @@ def blogView(request):
         if category == "all":
             # Sorts The Articles
             articles = sorted(
-                articles, 
+                articles,
                 key = lambda one_article: one_article.visitors,
                 reverse = True
             )
@@ -2241,7 +2258,7 @@ def blogView(request):
         else:
             # Filters The Articles
             filtered_articles = [
-                one_article for one_article in articles 
+                one_article for one_article in articles
                 if category in one_article.categories
             ]
 
@@ -2256,7 +2273,7 @@ def blogView(request):
         if category == "all":
             # Sorts The Articles
             articles = sorted(
-                articles, 
+                articles,
                 key = lambda one_article: one_article.rating,
                 reverse = True
             )
@@ -2264,7 +2281,7 @@ def blogView(request):
         else:
             # Filters The Articles
             filtered_articles = [
-                one_article for one_article in articles 
+                one_article for one_article in articles
                 if category in one_article.categories
             ]
 
@@ -2279,14 +2296,14 @@ def blogView(request):
         if category == "all":
             # Sorts The Articles
             articles = sorted(
-                articles, 
+                articles,
                 key = lambda one_article: one_article.title
             )
-        
+
         else:
             # Filters The Articles
             filtered_articles = [
-                one_article for one_article in articles 
+                one_article for one_article in articles
                 if category in one_article.categories
             ]
 
@@ -2300,15 +2317,15 @@ def blogView(request):
         if category == "all":
             # Sorts The Articles
             articles = sorted(
-                articles, 
+                articles,
                 key = lambda one_article: one_article.title,
                 reverse = True
             )
-        
+
         else:
             # Filters The Articles
             filtered_articles = [
-                one_article for one_article in articles 
+                one_article for one_article in articles
                 if category in one_article.categories
             ]
 
@@ -2378,12 +2395,12 @@ def blogThemeView(request, theme):
                     )
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
                         "message": _("Hodnotenie bolo úspešne odoslané.")
                     }, status = 200)
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Hodnotenie nie je možné odoslať bez prihlásenia.")
                 }, status = 401)
 
@@ -2391,7 +2408,7 @@ def blogThemeView(request, theme):
                 captureError(f"An error occurred while adding the rating.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Pri pridávaní hodnotenia došlo k chybe.")
                 }, status = 500)
 
@@ -2429,12 +2446,12 @@ def blogThemeView(request, theme):
                         comment.save() # Saves The Comment
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
                         "message": _("Nahlásenie bolo úspešne odoslané.")
                     }, status = 200)
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Nahlásenie nie je možné odoslať bez prihlásenia.")
                 }, status = 401)
 
@@ -2442,7 +2459,7 @@ def blogThemeView(request, theme):
                 captureError(f"An error occurred while submitting the report.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Pri odosielaní nahlásenia došlo k chybe.")
                 }, status = 500)
 
@@ -2477,25 +2494,25 @@ def blogThemeView(request, theme):
                     }
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
 
                         "logged_in_user": {
                             "logged_in_user_id": logged_in_user_id
-                        }, 
+                        },
 
-                        "comment": comment_data, 
+                        "comment": comment_data,
                         "message": _("Komentár pre článok bol úspešne pridaný.")
                     }, status = 201)
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Komentár nie je možné pridať bez prihlásenia.")
                 }, status = 401)
 
             except ValidationError as error:
                 # Returns The Error Message From Models
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": str(error.message)
                 }, status = 400)
 
@@ -2503,7 +2520,7 @@ def blogThemeView(request, theme):
                 captureError(f"An error occurred while adding a comment.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Pri pridávaní komentáru došlo k chybe.")
                 }, status = 500)
 
@@ -2526,7 +2543,7 @@ def blogThemeView(request, theme):
                         comment.save() # Updates The Comment
 
                         return JsonResponse({
-                            "success": True, 
+                            "success": True,
                             "message": _("Označenie páči sa mi to bolo úspešne pridané.")
                         }, status = 200)
 
@@ -2535,14 +2552,14 @@ def blogThemeView(request, theme):
                         comment.likes_from_users.remove(logged_in_user) # Removes The User To Likes From Users In Comment
                         comment.likes = F("likes") - 1 # Decreases The Likes Counter
                         comment.save() # Updates The Comment
-                        
+
                         return JsonResponse({
-                            "success": True, 
+                            "success": True,
                             "message": _("Označenie páči sa mi to bolo úspešne odstránené.")
                         }, status = 200)
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Označenie páči sa mi to nie je možné zmeniť bez prihlásenia.")
                 }, status = 401)
 
@@ -2550,7 +2567,7 @@ def blogThemeView(request, theme):
                 captureError(f"An error occurred while changing a like.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Pri zmene označenia páči sa mi to došlo k chybe.")
                 }, status = 500)
 
@@ -2570,7 +2587,7 @@ def blogThemeView(request, theme):
                         id = int(comment_id)
                     ) if logged_in_user.role == "developer" or logged_in_user.role == "admin" else get_object_or_404(
                         ArticleForum,
-                        id = int(comment_id), 
+                        id = int(comment_id),
                         user_id = logged_in_user_id
                     )
 
@@ -2578,12 +2595,12 @@ def blogThemeView(request, theme):
                         comment.delete() # Deletes The Comment
 
                         return JsonResponse({
-                            "success": True, 
+                            "success": True,
                             "message": _("Komentár bol úspešne odstránený.")
                         }, status = 200)
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Komentár sa nepodarilo odstrániť.")
                     }, status = 400)
 
@@ -2591,7 +2608,7 @@ def blogThemeView(request, theme):
                     captureError(f"An error occurred while deleting the comment from the post.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri odstraňovaní komentáru došlo k chybe.")
                     }, status = 500)
 
@@ -2644,14 +2661,14 @@ def blogThemeView(request, theme):
         not_found = False # Sets The Information That The Article Was Found
 
         comments_by_parent = defaultdict(list) # Stores The Comments By Parent (Splits Comments Into Parent And Child Comments)
-        
+
         for one_comment in article.visible_comments:
             comments_by_parent[one_comment.parent_id].append(one_comment) # Appends The Comment To The Comments By Parent
-        
+
         article.nested_comments = dict(comments_by_parent) # Sets The Nested Comments
         article.root_comments = comments_by_parent[None] # Sets The Root Comments
 
-    if not request.COOKIES.get(article.link):
+    if article and not request.COOKIES.get(article.link):
         Articles.objects.filter(id = article.id).update(visitors = F("visitors") + 1) # Adds 1 Visitor to The Article's Unique Visitors
 
     subscription = None # Stores The Subscription Data
@@ -2686,15 +2703,19 @@ def blogThemeView(request, theme):
             "not_found": not_found
         })
 
+    if not article:
+        response.status_code = 404 # The Template Shows The "Not Found" State, The Status Tells Crawlers The Page Doesn't Exist
+        return response
+
     response.set_cookie(article.link, "visited", expires = timezone.now() + timedelta(days = 365)) # Sets 1 Year Timed Cookie About Information That The User Has Already Visited The Article
     return response # Returns The Response
-    
+
 def writeArticleView(request):
     logged_in_user_id = request.session.get("logged_in_user_id")
 
     if request.method == "POST":
         write_article_form = writeArticleForm(request.POST, request.FILES) # Gets The Write Article Form
-        
+
         # Validates The Write Article Form
         if write_article_form.is_valid():
             try:
@@ -2724,7 +2745,7 @@ def writeArticleView(request):
             except Exception as error:
                 messages.add_message(request, messages.ERROR, _("Pri pridávaní článku došlo k chybe")) # Sets The Message
                 captureError(f"An error occurred while adding the article.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
-        
+
         else:
             messages.add_message(request, messages.ERROR, _("Pridávanie článku zlyhalo")) # Sets The Message
             captureError(f"Adding article failed.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
@@ -2778,12 +2799,12 @@ def trainingSessionView(request):
 
         weekly_activity_result = [] # Stores The  Weekly Activity Result (For Example: [{"day": "ŠT", "total_elapsed_time": 2872}, {"day": "PI", "total_elapsed_time": 1451}, {"day": "SO", "total_elapsed_time": 825}, {"day": "NE", "total_elapsed_time": 639}, {"day": "PO", "total_elapsed_time": 2104}, {"day": "UT", "total_elapsed_time": 2555}, {"day": "ST", "total_elapsed_time": 3000}])
 
-        # Fills And Sorts Result From The Oldest Date To The Today's Date 
+        # Fills And Sorts Result From The Oldest Date To The Today's Date
         for i in range(6, -1, -1):
             day = today - timedelta(days = i) # Gets The Day
             label = weekday_labels[day.weekday()] # Gets The Label
 
-            # Appends The Day Activity To The Weekly Activity Result 
+            # Appends The Day Activity To The Weekly Activity Result
             weekly_activity_result.append({
                 "day": label,
                 "total_elapsed_time": weekly_activity_dictionary.get(day, 0)
@@ -2823,14 +2844,14 @@ def trainingSessionView(request):
         if official_tasks_amount < 3:
             needed_tasks = 3 - official_tasks_amount # Gets The Amount Of Still Needed Tasks
             existing_tasks_ids = official_tasks.values_list("id", flat = True) # Gets The Existing Tasks IDs
-        
+
             # Gets New Random Tasks
             new_random_tasks = OfficialTasks.objects.exclude(
                 id__in = existing_tasks_ids
             ).order_by(
                 "?"
             )[:needed_tasks]
-            
+
             # Gets New Official Tasks
             new_official_tasks = [
                 UserDailyOfficialTasks(user = logged_in_user, task = one_task)
@@ -2867,11 +2888,11 @@ def trainingSessionView(request):
         xp_boost_expiration_time = None # Stores The XP Boost Expiration Time
         is_xp_boost_available = False # Stores The Information If The XP Boost Is Available
         is_xp_boost_active = False # Stores The Information If The XP Boost Is Active
-        
+
         if logged_in_user.xp_boost_expiration_time and logged_in_user.xp_boost_expiration_time > now:
             xp_boost_expiration_time = logged_in_user.xp_boost_expiration_time # Sets The XP Boost Expiration Time
             is_xp_boost_active = True # Stores The Information That The XP Boost Is Active
-            
+
         else:
             already_claimed_today = False # Stores The Information If The User Has Already Claimed The XP Boost
 
@@ -2884,9 +2905,9 @@ def trainingSessionView(request):
             if not already_claimed_today:
                 # Gets One Of The Yesterday's Activity
                 yesterdays_activity = Activity.objects.filter(
-                    user = logged_in_user, 
+                    user = logged_in_user,
                     end_time__date = yesterday
-                ).exists() 
+                ).exists()
 
                 if yesterdays_activity:
                     is_xp_boost_available = True # Stores The Information That The XP Boost Is Available
@@ -2910,8 +2931,8 @@ def trainingSessionView(request):
                         Users.objects.filter(id = logged_in_user_id).update(xp_boost_expiration_time = xp_boost_expiration_time) # Stores The New XP Boost Expiration Time
 
                     return JsonResponse({
-                        "success": True, 
-                        "xp_boost_expiration_time": xp_boost_expiration_time, 
+                        "success": True,
+                        "xp_boost_expiration_time": xp_boost_expiration_time,
                         "message": _("Navýšenie XP bolo úspešne uplatnené.")
                     }, status = 200)
 
@@ -2919,7 +2940,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while using the available XP boost.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri uplatňovaní navýšenia XP došlo k chybe.")
                     }, status = 500)
 
@@ -2931,7 +2952,7 @@ def trainingSessionView(request):
 
                     # Gets The Task From User's Daily Official Tasks
                     users_daily_official_task = UserDailyOfficialTasks.objects.filter(
-                        user = logged_in_user, 
+                        user = logged_in_user,
                         task = task
                     ).first()
 
@@ -2964,30 +2985,30 @@ def trainingSessionView(request):
                                 )
 
                             return JsonResponse({
-                                "success": True, 
-                                "progress_percentage": 100, 
-                                "is_completed": True, 
-                                "first_completion": True, 
-                                "gained_xp": task.xp, 
+                                "success": True,
+                                "progress_percentage": 100,
+                                "is_completed": True,
+                                "first_completion": True,
+                                "gained_xp": task.xp,
                                 "message": _("Úloha bola úspešne dokončená.")
                             }, status = 200)
 
                         return JsonResponse({
-                            "success": True, 
-                            "progress_percentage": users_daily_official_task.progress_percentage, 
-                            "is_completed": False, 
-                            "first_completion": True, 
-                            "gained_xp": task.xp, 
+                            "success": True,
+                            "progress_percentage": users_daily_official_task.progress_percentage,
+                            "is_completed": False,
+                            "first_completion": True,
+                            "gained_xp": task.xp,
                             "message": _("Pokrok úlohy bol úspešne zaznamenaný.")
                         }, status = 200)
 
                     else:
                         return JsonResponse({
-                            "success": True, 
-                            "progress_percentage": 100, 
-                            "is_completed": True, 
-                            "first_completion": False, 
-                            "gained_xp": 0, 
+                            "success": True,
+                            "progress_percentage": 100,
+                            "is_completed": True,
+                            "first_completion": False,
+                            "gained_xp": 0,
                             "message": _("Úloha už bola dokončená.")
                         }, status = 200)
 
@@ -2995,7 +3016,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while marking the official task as completed.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri označovaní úlohy za dokončenú došlo k chybe.")
                     }, status = 500)
 
@@ -3017,8 +3038,8 @@ def trainingSessionView(request):
                     }
 
                     return JsonResponse({
-                        "success": True, 
-                        "custom_task": custom_task, 
+                        "success": True,
+                        "custom_task": custom_task,
                         "message": _("Úloha bola úspešne pridaná.")
                     }, status = 201)
 
@@ -3026,7 +3047,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while adding the new custom task.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri pridávaní úlohy došlo k chybe.")
                     }, status = 500)
 
@@ -3040,7 +3061,7 @@ def trainingSessionView(request):
                     task.save(update_fields = ["is_completed"]) # Saves The Updated Task
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
                         "message": _("Stav úlohy bol úspešne zmenený.")
                     }, status = 200)
 
@@ -3048,7 +3069,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while changing the completion of the custom task.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri zmene stavu úlohy došlo k chybe.")
                     }, status = 500)
 
@@ -3061,7 +3082,7 @@ def trainingSessionView(request):
                     task.delete() # Deletes The Task
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
                         "message": _("Úloha bola úspešne odstránená.")
                     }, status = 200)
 
@@ -3069,7 +3090,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while deleting the custom task.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri odstraňovaní úlohy došlo k chybe.")
                     }, status = 500)
 
@@ -3085,7 +3106,7 @@ def trainingSessionView(request):
                     ).delete()
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
                         "message": _("Úlohy boli úspešne odstránené.")
                     }, status = 200)
 
@@ -3093,7 +3114,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while deleting the completed custom tasks.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri odstraňovaní úloh došlo k chybe.")
                     }, status = 500)
 
@@ -3105,12 +3126,12 @@ def trainingSessionView(request):
                     # Updates The Order Of All The User's Custom Tasks
                     for index, task_id in enumerate(tasks_ids):
                         CustomTasks.objects.filter(
-                            id = task_id, 
+                            id = task_id,
                             user_id = logged_in_user_id
                         ).update(order = index)
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
                         "message": _("Poradie úloh bolo úspešne zmenené.")
                     }, status = 200)
 
@@ -3118,7 +3139,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while changing the order of custom tasks.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri pokuse o zmenu poradia úloh došlo k chybe.")
                     }, status = 500)
 
@@ -3145,7 +3166,7 @@ def trainingSessionView(request):
                         }, status = 400)
 
                     return JsonResponse({
-                        "success": True, 
+                        "success": True,
                         "gained_xp": gained_xp,
                         "message": _("Aktivita bola úspešne zaznamenaná.")
                     }, status = 201)
@@ -3154,7 +3175,7 @@ def trainingSessionView(request):
                     captureError(f"An error occurred while recording the activity.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri zaznamenávaní aktivity došlo k chybe.")
                     }, status = 500)
 
@@ -3227,7 +3248,7 @@ def manageTrainingPlansView(request):
         if request.method == "POST":
             try:
                 training_plan_data = json.loads(request.body) # Gets The Training Plan Data
-                
+
                 for one_object in training_plan_data:
                     # New Training Plan
                     if one_object["action"] == "new_training_plan":
@@ -3266,7 +3287,7 @@ def manageTrainingPlansView(request):
                         training_plan.filter(training_plan_key = one_object["training_plan_key"]).delete() # Deletes Exercises With Similar Training Plan Key
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Zmeny v tréningovom pláne boli úspešne vykonané.")
                 }, status = 201)
 
@@ -3274,7 +3295,7 @@ def manageTrainingPlansView(request):
                 captureError(f"An error occurred while making changes to the training plan.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                 return JsonResponse({
-                    "success": False, 
+                    "success": False,
                     "message": _("Pri vykonávaní zmien v tréningovom pláne došlo k chybe.")
                 }, status = 500)
 
@@ -3287,7 +3308,7 @@ def manageTrainingPlansView(request):
                 "plan": logged_in_user.subscription.plan,
                 "is_active": logged_in_user.subscription.is_active
             }
-        
+
         return render(request, "app/manage_training_plans.html", {
             "logged_in_user": {
                 "username": logged_in_user.username,
@@ -3310,7 +3331,13 @@ def communityView(request):
         logged_in_user = Users.objects.select_related("subscription").filter(id = logged_in_user_id).first() if logged_in_user_id else None # Gets The Logged In User If Is Available
 
         try:
-            searched_users_history = json.loads(request.body) # Gets The Searched Users History
+            searched_users_history = json.loads(request.body or "[]") # Gets The Searched Users History
+
+            # The History Comes From The Browser's Local Storage, So Anything Else Than A List Of Usernames Is Treated As An Empty History
+            if not isinstance(searched_users_history, list):
+                searched_users_history = []
+
+            searched_users_history = list(dict.fromkeys(one_username for one_username in searched_users_history if isinstance(one_username, str)))[:3] # Keeps Only Unique Usernames (At Most 3 Are Shown)
 
             # Gets The Loaded Users From History
             loaded_users_from_history = Users.objects.filter(
@@ -3343,7 +3370,7 @@ def communityView(request):
                     queryset = FollowRelation.objects.filter(status = "accepted").select_related("from_user"),
                     to_attr = "accepted_followers"
                 ),
-                
+
                 # Gets All Following Users With All Related Data
                 Prefetch(
                     "following_relations",
@@ -3391,7 +3418,7 @@ def communityView(request):
                         queryset = FollowRelation.objects.filter(status = "accepted").select_related("from_user"),
                         to_attr = "accepted_followers"
                     ),
-                    
+
                     # Gets All Following Users With All Related Data
                     Prefetch(
                         "following_relations",
@@ -3441,23 +3468,30 @@ def communityView(request):
 
             if logged_in_user:
                 return JsonResponse({
-                    "success": True, 
-                    "logged_in_user_id": logged_in_user_id, 
-                    "users": loaded_users, 
+                    "success": True,
+                    "logged_in_user_id": logged_in_user_id,
+                    "users": loaded_users,
                     "message": _("Užívatelia boli úspešne načítaný.")
                 }, status = 200)
 
             return JsonResponse({
-                "success": True, 
-                "users": loaded_users, 
+                "success": True,
+                "users": loaded_users,
                 "message": _("Užívatelia boli úspešne načítaný.")
             }, status = 200)
+
+        # Malformed JSON Body Is A Bad Request, Not A Server Error
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JsonResponse({
+                "success": False,
+                "message": _("Pri načítavaní užívateľov došlo k chybe.")
+            }, status = 400)
 
         except Exception as error:
             captureError(f"An error occurred while loading the users.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Pri načítavaní užívateľov došlo k chybe.")
             }, status = 500)
 
@@ -3467,14 +3501,29 @@ def communityView(request):
         logged_in_user = Users.objects.select_related("subscription").filter(id = logged_in_user_id).first() if logged_in_user_id else None # Gets The Logged In User If Is Available
 
         try:
-            searched_text = json.loads(request.body) # Gets The Searched Text
-            
+            searched_text = json.loads(request.body or "null") # Gets The Searched Text
+
+            if not isinstance(searched_text, str):
+                return JsonResponse({
+                    "success": False,
+                    "message": _("Pri hľadaní užívateľov došlo k chybe.")
+                }, status = 400)
+
+            if not searched_text.strip():
+                return JsonResponse({
+                    "success": True,
+                    "users": [],
+                    "message": _("Užívatelia boli úspešné nájdený.")
+                }, status = 200)
+
+            searched_text = searched_text.strip()[:100] # Limits The Searched Text Length
+
             # Filters Users By Searched Text (Case-Insensitive)
             users = Users.objects.filter(
                 Q(account_status = "OK") & (
-                    Q(first_name__icontains = searched_text) | 
-                    Q(last_name__icontains = searched_text) | 
-                    Q(username__icontains = searched_text) | 
+                    Q(first_name__icontains = searched_text) |
+                    Q(last_name__icontains = searched_text) |
+                    Q(username__icontains = searched_text) |
                     Q(friend_code__contains = searched_text)
                 )
             ).select_related(
@@ -3511,7 +3560,7 @@ def communityView(request):
                     queryset = FollowRelation.objects.filter(status = "accepted").select_related("from_user"),
                     to_attr = "accepted_followers"
                 ),
-                
+
                 # Gets All Following Users With All Related Data
                 Prefetch(
                     "following_relations",
@@ -3525,15 +3574,15 @@ def communityView(request):
 
             if logged_in_user:
                 users = users.exclude(id = logged_in_user_id) # Removes The Logged In User From Users
-            
+
             # Creates Valid Format Of Users For JSON Response
             users_data = [
                 {
-                    "id": one_user.id, 
-                    "first_name": one_user.first_name, 
-                    "last_name": one_user.last_name, 
+                    "id": one_user.id,
+                    "first_name": one_user.first_name,
+                    "last_name": one_user.last_name,
                     "username": one_user.username,
-                    "profile_picture_name": one_user.profile_picture_name, 
+                    "profile_picture_name": one_user.profile_picture_name,
                     "friend_code": one_user.friend_code,
                     "private_account": one_user.private_account,
                     "followers": len(one_user.accepted_followers),
@@ -3550,23 +3599,30 @@ def communityView(request):
 
             if logged_in_user:
                 return JsonResponse({
-                    "success": True, 
-                    "logged_in_user_id": logged_in_user_id, 
-                    "users": users_data, 
+                    "success": True,
+                    "logged_in_user_id": logged_in_user_id,
+                    "users": users_data,
                     "message": _("Užívatelia boli úspešné nájdený.")
                 }, status = 200)
 
             return JsonResponse({
-                "success": True, 
-                "users": users_data, 
+                "success": True,
+                "users": users_data,
                 "message": _("Užívatelia boli úspešné nájdený.")
             }, status = 200)
+
+        # Malformed JSON Body Is A Bad Request, Not A Server Error
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JsonResponse({
+                "success": False,
+                "message": _("Pri hľadaní užívateľov došlo k chybe.")
+            }, status = 400)
 
         except Exception as error:
             captureError(f"An error occurred while searching for users.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Pri hľadaní užívateľov došlo k chybe.")
             }, status = 500)
 
@@ -3631,7 +3687,7 @@ def communityView(request):
                 queryset = FollowRelation.objects.filter(status = "accepted").select_related("from_user"),
                 to_attr = "accepted_followers"
             ),
-            
+
             # Gets All Following Users With All Related Data
             Prefetch(
                 "user__following_relations",
@@ -3660,7 +3716,7 @@ def communityView(request):
             if request.POST.get("upload_post_form_submit"):
                 wants_json = "application/json" in request.headers.get("Accept", "") # The Upload Dialog Sends The Form With fetch And Shows JSON Errors Itself
                 recaptcha_response = request.POST.get("g-recaptcha-response") # Gets The reCaptcha Response
-                
+
                 # Gets The reCaptcha Data
                 recaptcha_data = {
                     "secret": settings.RECAPTCHA_SECRET_KEY,
@@ -3701,7 +3757,7 @@ def communityView(request):
                         # Converts The Media Data To The Dictionary Format (For Example: {"photo1.jpg": {"order": 0, "is_muted": False}, "photo2.jpg": {"order": 1, "is_muted": False}})
                         media_data_dictionary = {
                             one_item["filename"]: {
-                                "order": int(one_item["order"]), 
+                                "order": int(one_item["order"]),
                                 "is_muted": bool(one_item["is_muted"]),
                                 "thumbnail_filename": str(one_item["thumbnail_filename"])
                             }
@@ -3715,7 +3771,7 @@ def communityView(request):
                                 "latitude": request.POST.get("latitude") or None,
                                 "longitude": request.POST.get("longitude") or None
                             }
-                            
+
                             # Gets The Coordinates If They Are Available
                             if coordinates_data["latitude"] and coordinates_data["longitude"]:
                                 coordinates = Point(float(coordinates_data["longitude"]), float(coordinates_data["latitude"])) # Converts Coordinates Format With GeoDjango
@@ -3742,7 +3798,7 @@ def communityView(request):
                                 Users.objects.filter(
                                     username__in = tagged_users_data
                                 ).values_list(
-                                    "id", 
+                                    "id",
                                     flat = True
                                 )
                             )
@@ -3771,7 +3827,7 @@ def communityView(request):
                             MAX_VIDEO_SIZE = max_video_size # 25MB For No Subscribers, 50MB For Subscribers With Basic Plan, 100MB For Subscribers With Premium Plan
                             MAX_VIDEO_DURATION = max_video_duration # 1 Minute For No Subscribers, 2 Minutes For Subscribers With Basic Plan, 3 Minutes For Subscribers With Premium Plan
                             MIN_VIDEO_DURATION = 1 # 1 Second
-                            
+
                             compress_tasks = [] # Stores All Compress Tasks
 
                             for one_file in selected_posts:
@@ -3780,13 +3836,13 @@ def communityView(request):
                                     one_file.seek(0)
                                     mime_type = magic.from_buffer(file_head, mime = True) # Gets The Mime Type
                                     is_video = mime_type.startswith("video/") # Stores The Information If The File Is Video
-                                    
+
                                     # Catches An Unsupported File
                                     if not (mime_type.startswith("image/") or is_video):
                                         new_post.delete() # Deletes The New Post
 
                                         return JsonResponse({
-                                            "success": False, 
+                                            "success": False,
                                             "message": _("Súbor nemá podporovaný formát:\n%(file)s") % {"file": one_file.name}
                                         }, status = 400)
 
@@ -3797,7 +3853,7 @@ def communityView(request):
                                         new_post.delete() # Deletes The New Post
 
                                         return JsonResponse({
-                                            "success": False, 
+                                            "success": False,
                                             "message": _("Súbor je príliš veľký:\n%(file)s") % {"file": one_file.name}
                                         }, status = 400)
 
@@ -3807,13 +3863,13 @@ def communityView(request):
                                         with open(temporary_video_path, 'wb+') as destination:
                                             for one_chunk in one_file.chunks():
                                                 destination.write(one_chunk)
-                                        
+
                                         try:
                                             video = VideoFileClip(temporary_video_path) # Opens The Video
                                             duration = video.duration # Gets The Video Duration
                                             video.close() # Closes The Video
 
-                                            if os.path.exists(temporary_video_path): 
+                                            if os.path.exists(temporary_video_path):
                                                 os.remove(temporary_video_path) # Deletes The Temporary Video File
 
                                             # Catches A Too Long Video
@@ -3821,7 +3877,7 @@ def communityView(request):
                                                 new_post.delete() # Deletes The New Post
 
                                                 return JsonResponse({
-                                                    "success": False, 
+                                                    "success": False,
                                                     "message": _("Video je príliš dlhé:\n%(file)s") % {"file": one_file.name}
                                                 }, status = 400)
 
@@ -3830,16 +3886,16 @@ def communityView(request):
                                                 new_post.delete() # Deletes The New Post
 
                                                 return JsonResponse({
-                                                    "success": False, 
+                                                    "success": False,
                                                     "message": _("Video je príliš krátke:\n%(file)s") % {"file": one_file.name}
                                                 }, status = 400)
 
                                         except Exception:
-                                            if os.path.exists(temporary_video_path): 
+                                            if os.path.exists(temporary_video_path):
                                                 os.remove(temporary_video_path)
 
                                             return JsonResponse({
-                                                "success": False, 
+                                                "success": False,
                                                 "message": _("Pri spracovávaní videa došlo k chybe:\n%(file)s") % {"file": one_file.name}
                                             }, status = 400)
 
@@ -3848,7 +3904,7 @@ def communityView(request):
                                     is_muted = file_settings["is_muted"] # Gets The Information If The Current File Is Muted
                                     thumbnail_filename = file_settings["thumbnail_filename"] # Gets The Video Thumbnail's Filename
                                     thumbnail_file = selected_thumbnails_dictionary.get(thumbnail_filename) # Gets The Thumbnail File
-                                    
+
                                     # Creates The New Post Media
                                     new_post_media = PostMedia.objects.create(
                                         post = new_post,
@@ -3871,7 +3927,7 @@ def communityView(request):
                                         # Gets The Compress Video Task
                                         compress_video_task = compressVideo.delay(
                                             logged_in_user_id,
-                                            post_media_id = new_post_media.id, 
+                                            post_media_id = new_post_media.id,
                                             custom_thumbnail_path = custom_thumbnail_path
                                         )
 
@@ -3881,7 +3937,7 @@ def communityView(request):
                                             "post_media_id": new_post_media.id,
                                             "post_id": new_post_media.post.public_id
                                         })
-                                    
+
                                     # Image
                                     elif not is_video:
                                         compress_image_task = compressImage.delay(new_post_media.id, logged_in_user_id) # Gets The Compress Image Task
@@ -3956,10 +4012,10 @@ def communityView(request):
             if request.headers.get("X-Requested-Action") == "tag-user":
                 try:
                     searched_tag = json.loads(request.body) # Gets The Searched Tag
-                    
+
                     # Gets Users For Tag (All Relevant Users By Searched Tag)
                     users_for_tag = Users.objects.filter(
-                        account_status = "OK", 
+                        account_status = "OK",
                         username__contains = searched_tag
                     ).exclude(id = logged_in_user_id).order_by("-creation_time") # Filters Users By Searched Tag (Case-Sensitive)
 
@@ -3977,8 +4033,8 @@ def communityView(request):
                     ]
 
                     return JsonResponse({
-                        "success": True, 
-                        "users": users_for_tag_data, 
+                        "success": True,
+                        "users": users_for_tag_data,
                         "message": "Užívatelia pre označenie boli úspešne nájdený."
                     }, status = 200)
 
@@ -3986,7 +4042,7 @@ def communityView(request):
                     captureError(f"An error occurred while searching for users for the tag.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                     return JsonResponse({
-                        "success": False, 
+                        "success": False,
                         "message": _("Pri hľadaní užívateľov pre označenie došlo k chybe.")
                     }, status = 500)
 
@@ -4029,7 +4085,7 @@ def loadPostsView(request):
             queryset = FollowRelation.objects.filter(status = "accepted").select_related("from_user"),
             to_attr = "accepted_followers"
         ),
-        
+
         # Gets All Following Users With All Related Data
         Prefetch(
             "user__following_relations",
@@ -4037,7 +4093,7 @@ def loadPostsView(request):
             to_attr = "accepted_following"
         ),
 
-        "tagged_users", 
+        "tagged_users",
 
         Prefetch(
             "media",
@@ -4074,8 +4130,8 @@ def loadPostsView(request):
         # Excludes Already Viewed Posts Which Were Viewed 30 Days Ago
         Exists(
             SeenPost.objects.filter(
-                post = OuterRef("pk"), 
-                user = logged_in_user, 
+                post = OuterRef("pk"),
+                user = logged_in_user,
                 viewed_at__lt = thirty_days_ago
             )
         )
@@ -4088,22 +4144,22 @@ def loadPostsView(request):
     if logged_in_user:
         # Gets Logged In User's Accepted Following Users IDs
         accepted_following_ids = FollowRelation.objects.filter(
-            from_user_id = logged_in_user_id, 
+            from_user_id = logged_in_user_id,
             status = "accepted"
         ).values("to_user_id")
 
         posts = posts.exclude(
             # Hides Posts Which Aren't For Public And The Post Doesn't Belong To Logged In User And The Logged In User Doesn't Follow The Post's Author
             (
-                Q(public_visibility = False) & 
-                ~Q(user_id = logged_in_user_id) & 
+                Q(public_visibility = False) &
+                ~Q(user_id = logged_in_user_id) &
                 ~Q(user_id__in = accepted_following_ids)
             ) |
 
             # Hides Posts From Authors Which Accounts Are Private And The Post Doesn't Belong To Logged In User And The Logged In User Doesn't Follow The Post's Author
             (
-                Q(user__private_account = True) & 
-                ~Q(user_id = logged_in_user_id) & 
+                Q(user__private_account = True) &
+                ~Q(user_id = logged_in_user_id) &
                 ~Q(user_id__in = accepted_following_ids)
             )
         )
@@ -4117,13 +4173,13 @@ def loadPostsView(request):
     # Filters Posts By Searched Text
     if searched_text:
         posts = posts.filter(
-            (Q(user__first_name__icontains = searched_text) | 
-            Q(user__last_name__icontains = searched_text) | 
-            Q(user__username__icontains = searched_text) | 
-            Q(description__icontains = searched_text) | 
+            (Q(user__first_name__icontains = searched_text) |
+            Q(user__last_name__icontains = searched_text) |
+            Q(user__username__icontains = searched_text) |
+            Q(description__icontains = searched_text) |
             Q(tagged_users__username__icontains = searched_text) |
-            Q(added_hashtags__icontains = searched_text) | 
-            Q(location__icontains = searched_text) | 
+            Q(added_hashtags__icontains = searched_text) |
+            Q(location__icontains = searched_text) |
             Q(tagged_users__first_name__icontains = searched_text) |
             Q(tagged_users__last_name__icontains = searched_text)) &
             Q(media__isnull = False)
@@ -4148,8 +4204,8 @@ def loadPostsView(request):
         captureError(f"An error occurred while searching for posts.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
-            "has_next": False, 
+            "success": False,
+            "has_next": False,
             "message": _("Pri hľadaní príspevkov došlo k chybe.")
         }, status = 500)
 
@@ -4230,24 +4286,24 @@ def loadPostsView(request):
 
     if logged_in_user:
         logged_in_user = {
-            "id": logged_in_user_id, 
+            "id": logged_in_user_id,
             "role": logged_in_user.role,
             "profile_picture_name": logged_in_user.profile_picture_name,
             "saved_posts": list(logged_in_user.saved_posts.values_list("public_id", flat = True)) # Public IDs, Matching The "id" Of Each Post In This Response
         }
 
         return JsonResponse({
-            "success": True, 
-            "has_next": page_posts.has_next(), 
-            "logged_in_user": logged_in_user, 
-            "posts": posts_data, 
+            "success": True,
+            "has_next": page_posts.has_next(),
+            "logged_in_user": logged_in_user,
+            "posts": posts_data,
             "message": _("Príspevky boli úspešné nájdené.")
         }, status = 200)
 
     return JsonResponse({
-        "success": True, 
-        "has_next": page_posts.has_next(), 
-        "posts": posts_data, 
+        "success": True,
+        "has_next": page_posts.has_next(),
+        "posts": posts_data,
         "message": _("Príspevky boli úspešné nájdené.")
     }, status = 200)
 
@@ -4279,7 +4335,7 @@ def loadPostCommentsView(request, post_id):
         page_post_root_comments = paginator.page(page_number) # Gets Only The Root Comments For The Selected Page
 
         post_root_comments_ids = [comment.id for comment in page_post_root_comments] # Gets All Post Root Comments IDs
-        
+
         # Gets The Post Replies Comments With All Related Data
         post_replies_comments_query = PostForum.objects.filter(
             Q(parent_id__in = post_root_comments_ids) | # Level 2 (Reply On Root Comment)
@@ -4306,8 +4362,8 @@ def loadPostCommentsView(request, post_id):
         captureError(f"An error occurred while searching for comments.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
         return JsonResponse({
-            "success": False, 
-            "has_next": False, 
+            "success": False,
+            "has_next": False,
             "message": _("Pri hľadaní komentárov došlo k chybe.")
         }, status = 500)
 
@@ -4341,9 +4397,9 @@ def loadPostCommentsView(request, post_id):
     ]
 
     return JsonResponse({
-        "success": True, 
-        "has_next": page_post_root_comments.has_next(), 
-        "visible_comments": post_comments_data, 
+        "success": True,
+        "has_next": page_post_root_comments.has_next(),
+        "visible_comments": post_comments_data,
         "message": _("Komentáre boli úspešné nájdené.")
     }, status = 200)
 
@@ -4377,7 +4433,7 @@ def streamVideo(request, user_id, media_id, filename):
 
 def getCompressionStatus(request, task_id):
     result = AsyncResult(task_id) # Gets The Result
-    
+
     # Stores The Upload Progress Data
     upload_progress = {
         "task_id": task_id,
@@ -4461,17 +4517,17 @@ def postView(request, post_id):
         # Creates The Has Save Column (True If The User Has Already Saved The Post)
         has_save = Exists(
             Users.objects.filter(
-                id = logged_in_user_id, 
+                id = logged_in_user_id,
                 saved_posts = OuterRef("pk")
             )
         )
     ).prefetch_related(
-        "tagged_users", 
+        "tagged_users",
         "likes_from_users",
 
         Prefetch(
             "user",
-            
+
             queryset = Users.objects.annotate(
                 # Creates The Has Follow Column (True If The Logged In User Is Following The User)
                 has_follow = Exists(
@@ -4497,7 +4553,7 @@ def postView(request, post_id):
                     queryset = FollowRelation.objects.filter(status = "accepted").select_related("from_user"),
                     to_attr = "accepted_followers"
                 ),
-                
+
                 # Gets All Following Users With All Related Data
                 Prefetch(
                     "following_relations",
@@ -4506,7 +4562,7 @@ def postView(request, post_id):
                 )
             )
         ),
-        
+
         Prefetch(
             "media",
 
@@ -4562,10 +4618,10 @@ def postView(request, post_id):
 
     if post != None:
         comments_by_parent = defaultdict(list) # Stores The Comments By Parent (Splits Comments Into Parent And Child Comments)
-        
+
         for one_comment in post.visible_comments:
             comments_by_parent[one_comment.parent_id].append(one_comment) # Appends The Comment To The Comments By Parent
-        
+
         post.nested_comments = dict(comments_by_parent) # Sets The Nested Comments
         post.root_comments = comments_by_parent[None] # Sets The Root Comments
 
@@ -4669,13 +4725,13 @@ def profileView(request, username):
 
         # Gets Followers With All Related Data
         followers = FollowRelation.objects.filter(
-            to_user = user, 
+            to_user = user,
             status = "accepted"
         ).select_related("from_user")
 
         # Gets Following Users With All Related Data
         following = FollowRelation.objects.filter(
-            from_user = user, 
+            from_user = user,
             status = "accepted"
         ).select_related("to_user")
 
@@ -4742,18 +4798,18 @@ def profileView(request, username):
                                 # Gets The Updated Follow Requests
                                 updated_follow_requests = FollowRelation.objects.filter(
                                     id = follow_request_id,
-                                    to_user = logged_in_user, 
+                                    to_user = logged_in_user,
                                     status = "pending"
                                 ).update(status = "accepted") # Accepts The Follow Request
 
                                 if updated_follow_requests == 0:
                                     return JsonResponse({
-                                        "success": False, 
+                                        "success": False,
                                         "message": _("Žiadosť neexistuje alebo už bola potvrdená.")
                                     }, status = 404)
 
                                 return JsonResponse({
-                                    "success": True, 
+                                    "success": True,
                                     "message": _("Žiadosť o sledovanie bola úspešne potvrdená.")
                                 }, status = 200)
 
@@ -4761,7 +4817,7 @@ def profileView(request, username):
                                 captureError(f"An error occurred while accepting the follow request.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                                 return JsonResponse({
-                                    "success": False, 
+                                    "success": False,
                                     "message": _("Pri potvrdení žiadosti o sledovanie došlo k chybe.")
                                 }, status = 500)
 
@@ -4773,18 +4829,18 @@ def profileView(request, username):
                                 # Gets The Deleted Follow Requests Amount
                                 deleted_follow_requests_amount, _deleted_per_model = FollowRelation.objects.filter(
                                     id = follow_request_id,
-                                    to_user = logged_in_user, 
+                                    to_user = logged_in_user,
                                     status = "pending"
                                 ).delete() # Removes The Follow Request
 
                                 if deleted_follow_requests_amount == 0:
                                     return JsonResponse({
-                                        "success": False, 
+                                        "success": False,
                                         "message": _("Žiadosť neexistuje alebo už bola odstránená.")
                                     }, status = 404)
 
                                 return JsonResponse({
-                                    "success": True, 
+                                    "success": True,
                                     "message": _("Žiadosť o sledovanie bola zamietnutá.")
                                 }, status = 200)
 
@@ -4792,7 +4848,7 @@ def profileView(request, username):
                                 captureError(f"An error occurred while rejecting the follow request.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                                 return JsonResponse({
-                                    "success": False, 
+                                    "success": False,
                                     "message": _("Pri zamietnutí žiadosti o sledovanie došlo k chybe.")
                                 }, status = 500)
 
@@ -4843,7 +4899,7 @@ def profileView(request, username):
 
                                 if not changes_details or logged_in_user.last_edit is None or timezone.now() - logged_in_user.last_edit >= edit_window:
                                     selected_profile_picture = request.FILES.get("select_profile_picture") # Gets The Selected Profile Picture
-                                    
+
                                     # Validates Before Anything Is Changed, So A Rejected Request Has No Side Effects
                                     # E-mail Addresses Aren't Unique At The Database Level, So Uniqueness Is Checked Here
                                     if email_address and email_address != logged_in_user.email_address and Users.objects.filter(email_address__iexact = email_address).exclude(id = logged_in_user_id).exists():
@@ -4881,7 +4937,7 @@ def profileView(request, username):
                                         profile_picture_name = logged_in_user.profile_picture_name # Gets The Profile Picture Name
                                         profile_picture_path = os.path.join(settings.MEDIA_ROOT, f"images/{str(logged_in_user_id)}/{logged_in_user.profile_picture_name}") # Gets The Profile Picture Path
 
-                                        if os.path.exists(profile_picture_path): 
+                                        if os.path.exists(profile_picture_path):
                                             os.remove(profile_picture_path) # Removes The Profile Picture File
 
                                         logged_in_user.profile_picture_name = "" # Updates The Profile Picture Name
@@ -4932,7 +4988,7 @@ def profileView(request, username):
                                             BioLinks.objects.filter(user = logged_in_user).delete() # Deletes All Previous User's Bio Links
 
                                             new_bio_links = [] # Stores The New Bio Links
-                                            
+
                                             # Removes White Spaces From Every URL
                                             for one_url in bio_links_list[:10]:
                                                 one_url = str(one_url).strip()
@@ -4971,7 +5027,7 @@ def profileView(request, username):
                             except Exception as error:
                                 messages.add_message(request, messages.ERROR, _("Pri vykonávaní zmien v účte došlo k chybe")) # Sets The Message
                                 captureError(f"An error occurred while making changes to your account.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
-                        
+
                         else:
                             messages.add_message(request, messages.ERROR, _("Zmeny sa nepodarilo vykonať")) # Sets The Message
                             captureError(f"Changes could not be made while editing account.\n\t- URL: {request.build_absolute_uri()}\n\t- User ID: {logged_in_user_id},\n\t- IP Address: {getClientIp(request)}\n") # Captures The Error
@@ -4991,7 +5047,7 @@ def profileView(request, username):
                             ).delete()
 
                             return JsonResponse({
-                                "success": True, 
+                                "success": True,
                                 "message": _("Sledovateľ bol odstránený.")
                             }, status = 200)
 
@@ -4999,10 +5055,10 @@ def profileView(request, username):
                             captureError(f"An error occurred while removing the follower.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                             return JsonResponse({
-                                "success": False, 
+                                "success": False,
                                 "message": _("Pri odstraňovaní sledovateľa došlo k chybe.")
                             }, status = 500)
-                
+
                 if request.GET.get("password-reset"):
                     # Issues The Code With Its Expiry Marker (Storing The Code Directly Made Every Code "Expired") And Sends It In The User's Language
                     if sendPasswordResetMail(logged_in_user, translation.get_language()): # In The Language Of The Page
@@ -5015,7 +5071,7 @@ def profileView(request, username):
                 if logged_in_user.private_account:
                     # Gets Follow Requests With All Related Data
                     follow_requests = FollowRelation.objects.filter(
-                        to_user = logged_in_user, 
+                        to_user = logged_in_user,
                         status = "pending"
                     ).select_related("from_user")
 
@@ -5114,7 +5170,7 @@ def profileView(request, username):
                                 reported_user.save() # Saves The Updated User
 
                             return JsonResponse({
-                                "success": True, 
+                                "success": True,
                                 "message": _("Nahlásenie bolo úspešne odoslané.")
                             }, status = 200)
 
@@ -5122,7 +5178,7 @@ def profileView(request, username):
                             captureError(f"An error occurred while submitting the report.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
                             return JsonResponse({
-                                "success": False, 
+                                "success": False,
                                 "message": _("Pri odosielaní nahlásenia došlo k chybe.")
                             }, status = 500)
 
@@ -5147,20 +5203,20 @@ def profileView(request, username):
                                 )
 
                                 return JsonResponse({
-                                    "success": True, 
+                                    "success": True,
                                     "message": _("Užívateľ bol obmedzený.")
                                 }, status = 200)
 
                             return JsonResponse({
-                                "success": False, 
+                                "success": False,
                                 "message": _("Užívateľa môže obmedziť len správca.")
                             }, status = 400)
 
                         except Exception as error:
                             captureError(f"An error occurred while suspending the user.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
-                            
+
                             return JsonResponse({
-                                "success": False, 
+                                "success": False,
                                 "message": _("Pri pokuse o obmedzenie užívateľa došlo k chybe.")
                             }, status = 500)
 
@@ -5179,7 +5235,7 @@ def profileView(request, username):
                     "unread_messages_amount": unread_messages_amount,
                     "posts": posts
                 })
-        
+
         return render(request, "app/profile.html", {
             "is_found": is_found,
             "user": user,
@@ -5207,14 +5263,32 @@ def chatView(request, username):
     logged_in_user = Users.objects.select_related("subscription").filter(id = logged_in_user_id).first() if logged_in_user_id else None # Gets The Logged In User If Is Available (Sender)
 
     if logged_in_user:
-        # Checks If The Profile With Searched Username Exists
-        if Users.objects.filter(username = username).exists():
-            receiver = Users.objects.filter(username = username).first() # Gets The User By Username (Receiver)
+        receiver = Users.objects.filter(username = username).first() # Gets The User By Username (Receiver)
+
+        # Checks If The Profile With Searched Username Exists (A Chat With Yourself Isn't Possible, The WebSocket Refuses It)
+        if receiver and receiver.id != logged_in_user.id:
+            # Gets The DM Room Of Both Users (The WebSocket Creates It With The First Message, So A Page Visit Doesn't)
+            chat_room = ChatRoom.objects.filter(
+                is_group = False,
+                members__user = logged_in_user
+            ).filter(
+                members__user = receiver
+            ).order_by("id").first()
+
+            # Only Messages Of This Conversation: Messages Sent Before Rooms Existed (Between These Two Users) And The Room's Messages
+            conversation_query = Q(room__isnull = True) & (
+                Q(sender = logged_in_user, receiver = receiver) |
+                Q(sender = receiver, receiver = logged_in_user)
+            )
+
+            if chat_room:
+                conversation_query |= Q(room = chat_room)
 
             # Gets Sender's And Receiver's Chats
             chats = Chat.objects.filter(
-                Q(sender = logged_in_user) & Q(receiver = receiver) | 
-                Q(sender = receiver)
+                conversation_query
+            ).exclude(
+                message_type = "system"
             ).annotate(
                 # Creates The Is Sender Column (True If The Logged In User Is The Sender)
                 is_sender = Case(
@@ -5222,6 +5296,8 @@ def chatView(request, username):
                     default = False,
                     output_field = BooleanField()
                 )
+            ).select_related(
+                "sender"
             ).prefetch_related(
                 "message_reactions__user"
             ).order_by(
@@ -5254,7 +5330,7 @@ def updateVideoWatchTime(request):
 
         if not post_media_id or not watch_time:
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Nepodarilo sa získať potrebné dáta pre zaznamenanie času pozerania videa.")
             }, status = 400)
 
@@ -5263,7 +5339,7 @@ def updateVideoWatchTime(request):
             author_id = PostMedia.objects.filter(
                 id = post_media_id
             ).values_list(
-                "post__user_id", 
+                "post__user_id",
                 flat = True
             ).first()
 
@@ -5281,13 +5357,13 @@ def updateVideoWatchTime(request):
                 )
 
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Celkový čas pozerania videa bol úspešne zaznamenaný.")
                 }, status = 200)
 
             else:
                 return JsonResponse({
-                    "success": True, 
+                    "success": True,
                     "message": _("Celkový čas pozerania videa nie je možné navýšiť vlastnému príspevku.")
                 }, status = 200)
 
@@ -5295,11 +5371,11 @@ def updateVideoWatchTime(request):
             captureError(f"An error occurred while recording the video watch time.\n\t- URL: {request.build_absolute_uri()}\n\t- IP Address: {getClientIp(request)}\n\t- Error: {error}\n") # Captures The Error
 
             return JsonResponse({
-                "success": False, 
+                "success": False,
                 "message": _("Pri zaznamenávaní času pozerania videa došlo k chybe.")
             }, status = 500)
 
     return JsonResponse({
-        "success": False, 
+        "success": False,
         "message": _("Celkový čas pozerania nie je možné zaznamenať bez prihlásenia.")
     }, status = 401)

@@ -5824,6 +5824,14 @@ msgstr "Schreiben..."
 msgid "Všetky práva vyhradené."
 msgstr "Alle Rechte vorbehalten."
 
+#: app/middleware.py app/views.py
+msgid "Niečo sa pokazilo"
+msgstr "Etwas ist schiefgelaufen"
+
+#: app/middleware.py app/views.py
+msgid "Platnosť stránky vypršala. Obnovte stránku a skúste to znova."
+msgstr "Diese Seite ist abgelaufen. Laden Sie die Seite neu und versuchen Sie es erneut."
+
 #~ msgid "PRÍSPEVKY"
 #~ msgstr "BEITRÄGE"
 

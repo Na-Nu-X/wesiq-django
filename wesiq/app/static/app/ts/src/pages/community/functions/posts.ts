@@ -42,7 +42,7 @@ export async function loadPosts(feed:HTMLDivElement, feed_report:HTMLParagraphEl
         })
 
         // Gets Full Loaded Posts Response
-        const full_loaded_posts_response:Response = await fetch(`/api/load-posts?${params.toString()}`, {
+        const full_loaded_posts_response:Response = await fetch(`/api/load-posts/?${params.toString()}`, {
             method: "GET",
 
             headers: {

@@ -7,39 +7,38 @@ from datetime import timedelta
 from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 
-# Environment Helpers (os.environ Values Are Strings, And The String "False" Is Truthy, So Flags Must Be Parsed)
+# Function For Get The Environment Bool
 def env_bool(name, default = False):
-    value = os.environ.get(name)
+    value = os.environ.get(name) # Gets The Value
 
     if value is None or value.strip() == "":
         return default
 
     return value.strip().lower() in ("1", "true", "yes", "on")
 
+# Function For Get The Environment Int
 def env_int(name, default = 0):
     value = os.environ.get(name, "").strip()
     return int(value) if value else default
 
+# Function For Get The Environment List
 def env_list(name, default = ""):
     return [one_item.strip() for one_item in os.environ.get(name, default).split(",") if one_item.strip()]
 
 # Returns The Same Redis URL Pointing To Another Database Number (e.g. redis://host:6379/0 -> redis://host:6379/1)
 def redis_url_with_db(url, db):
-    parts = urlsplit(url)
+    parts = urlsplit(url) # Gets The Parts
     return urlunsplit((parts.scheme, parts.netloc, f"/{db}", parts.query, parts.fragment))
 
-# General
-DOMAIN_URL = os.environ.get("DOMAIN_URL") # Stores The Domain URL
-BASE_DIR = Path(__file__).resolve().parent.parent
+DOMAIN_URL = os.environ.get("DOMAIN_URL") # Gets The Domain URL
+BASE_DIR = Path(__file__).resolve().parent.parent # Gets The Base DIR
 
-DEBUG = env_bool("DEBUG", False)
-SECRET_KEY = os.environ.get("SECRET_KEY")
+DEBUG = env_bool("DEBUG", False) # Gets The Information If The App Is In Debug Mode
+SECRET_KEY = os.environ.get("SECRET_KEY") # Gets The Secret Key
 
-# Fails Fast Instead Of Running Production With A Missing Or Placeholder Key
 if not DEBUG and (not SECRET_KEY or SECRET_KEY == "SECRET_KEY" or len(SECRET_KEY) < 32):
     raise ImproperlyConfigured("SECRET_KEY must be set to a long random value when DEBUG is False.")
 
-# HTTPS / Production Settings (All Off By Default, Enabled From .env In Production)
 SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", False)
 SESSION_COOKIE_SECURE = env_bool("SESSION_COOKIE_SECURE", False)
 CSRF_COOKIE_SECURE = env_bool("CSRF_COOKIE_SECURE", False)
@@ -54,18 +53,17 @@ SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
 X_FRAME_OPTIONS = "DENY"
 
-# CORS (Only Matters For Browsers; The Native App Isn't Restricted By CORS)
-# Comma-Separated Origins, e.g. "https://wesiq.com,http://localhost:8081". Everything Is Allowed Only In DEBUG When Unset.
+# CORS (The Native App Isn't Restricted By CORS)
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
 CORS_ALLOW_ALL_ORIGINS = DEBUG and not CORS_ALLOWED_ORIGINS
-CORS_ALLOW_CREDENTIALS = False # Cookies Are Never Sent Cross-Origin; The Native App Uses Bearer Tokens
+CORS_ALLOW_CREDENTIALS = False # Cookies Are Never Sent Cross-Origin, The Native App Uses Bearer Tokens
 CORS_URLS_REGEX = r"^/native-api/.*$" # CORS Headers Only On The Native API
 CORS_ALLOW_HEADERS = list(default_headers) + ["x-device-id"]
 
-ALLOWED_HOSTS = env_list("ALLOWED_HOSTS") # ALLOWED_HOSTS
+ALLOWED_HOSTS = env_list("ALLOWED_HOSTS") # Gets The Allowed Hosts
 
-# Extra Trusted Origins For CSRF (e.g. "https://wesiq.com,https://your-domain.ngrok-free.dev")
 CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS")
+CSRF_FAILURE_VIEW = "app.views.csrfFailureView" # Page Actions Get A JSON 403 Instead Of The HTML Page
 
 # Apps
 INSTALLED_APPS = [
@@ -116,8 +114,10 @@ MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware", # HTTPS Redirect, HSTS, nosniff, Referrer-Policy (Was Disabled)
     "django.contrib.sessions.middleware.SessionMiddleware",
+    "app.middleware.StaleSessionUserMiddleware", # Forgets A Session's Logged In User Whose Account Was Deleted
     "django.middleware.locale.LocaleMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "app.middleware.ActionJsonResponseMiddleware", # Page Actions (X-Requested-Action) Always Get JSON, Never An HTML Page
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
@@ -152,7 +152,7 @@ TEMPLATES = [
 ]
 
 # Static Files (CSS, JavaScript, Images)
-STATIC_URL = "static/"
+STATIC_URL = "/static/"
 
 STATICFILES_DIRS = [
     BASE_DIR / "static"
@@ -334,14 +334,11 @@ if not LOGS_DIR.exists():
     LOGS_DIR.mkdir(parents = True, exist_ok = True)
 
 # Reverse Proxy
-# Only Trust X-Forwarded-* Headers When A Proxy That Overwrites Them Sits In Front Of Django (Otherwise Clients Can Spoof Them)
 BEHIND_PROXY = env_bool("BEHIND_PROXY", False)
 USE_X_FORWARDED_HOST = BEHIND_PROXY
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https") if BEHIND_PROXY else None
 
 # Rate Limiting (django-ratelimit)
-# Behind A Proxy REMOTE_ADDR Is The Proxy's IP, So Every User Would Share One Bucket. Set This To The Header Your Proxy
-# Overwrites With The Real Client IP (e.g. "HTTP_X_REAL_IP"). Defaults To REMOTE_ADDR.
 RATELIMIT_IP_META_KEY = os.environ.get("RATELIMIT_IP_META_KEY") or None
 
 # Stripe

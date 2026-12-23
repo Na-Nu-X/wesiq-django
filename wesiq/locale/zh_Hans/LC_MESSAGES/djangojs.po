@@ -196,3 +196,7 @@ msgstr "显示密码"
 #: app/static/app/ts/src/utils/password.ts:54
 msgid "Zadajte váš e-mail"
 msgstr "输入您的电子邮件"
+
+#: app/static/app/ts/src/pages/community/functions/comments.ts
+msgid "Pri hľadaní komentárov došlo k chybe."
+msgstr "加载评论时出错。"

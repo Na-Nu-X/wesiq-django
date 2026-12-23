@@ -5,11 +5,11 @@ from .models import Users, FollowRelation, SpecialBadges, UserDailyOfficialTasks
 @admin.register(Users)
 class UsersAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "first_name", 
-        "last_name", 
-        "username", 
-        "email_address", 
+        "id",
+        "first_name",
+        "last_name",
+        "username",
+        "email_address",
         "phone_number",
         "role",
         "language",
@@ -31,12 +31,12 @@ class UsersAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "username", 
+        "username",
         "creation_time"
     ]
 
     search_fields = [
-        "first_name", 
+        "first_name",
         "last_name",
         "username",
         "email_address",
@@ -51,22 +51,22 @@ class UsersAdmin(ModelAdmin):
 @admin.register(FollowRelation)
 class FollowRelationAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "from_user", 
-        "to_user", 
-        "status", 
+        "id",
+        "from_user",
+        "to_user",
+        "status",
         "created_at"
     ]
 
     list_filter = [
-        "from_user", 
+        "from_user",
         "to_user",
         "status"
     ]
 
     search_fields = [
-        "from_user", 
-        "to_user"
+        "from_user__username",
+        "to_user__username"
     ]
 
     list_editable = []
@@ -74,20 +74,20 @@ class FollowRelationAdmin(ModelAdmin):
 @admin.register(SpecialBadges)
 class SpecialBadgesAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "user", 
-        "title", 
-        "data", 
+        "id",
+        "user",
+        "title",
+        "data",
         "obtained_in"
     ]
 
     list_filter = [
-        "user", 
+        "user",
         "obtained_in"
     ]
 
     search_fields = [
-        "user", 
+        "user__username",
         "title"
     ]
 
@@ -99,23 +99,23 @@ class SpecialBadgesAdmin(ModelAdmin):
 @admin.register(UserDailyOfficialTasks)
 class UserDailyOfficialTasksAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "task", 
-        "user", 
-        "progress_percentage", 
+        "id",
+        "task",
+        "user",
+        "progress_percentage",
         "is_completed",
         "created_at"
     ]
 
     list_filter = [
-        "task", 
+        "task",
         "progress_percentage",
         "is_completed",
         "created_at"
     ]
 
     search_fields = [
-        "task"
+        "task__title"
     ]
 
     list_editable = []
@@ -123,15 +123,15 @@ class UserDailyOfficialTasksAdmin(ModelAdmin):
 @admin.register(UsersReport)
 class UsersReportAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "reported_user", 
-        "reporting_user", 
-        "reason", 
+        "id",
+        "reported_user",
+        "reporting_user",
+        "reason",
         "created_at"
     ]
 
     list_filter = [
-        "reported_user", 
+        "reported_user",
         "reporting_user",
         "reason",
         "created_at"
@@ -146,10 +146,10 @@ class UsersReportAdmin(ModelAdmin):
 @admin.register(Activity)
 class ActivityAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "user", 
-        "end_time", 
-        "elapsed_time", 
+        "id",
+        "user",
+        "end_time",
+        "elapsed_time",
         "gained_xp",
         "type",
         "training_plan_day",
@@ -158,13 +158,13 @@ class ActivityAdmin(ModelAdmin):
 
     list_filter = [
         "user",
-        "end_time", 
+        "end_time",
         "elapsed_time",
         "gained_xp"
     ]
 
     search_fields = [
-        "user"
+        "user__username"
     ]
 
     list_editable = []
@@ -172,9 +172,9 @@ class ActivityAdmin(ModelAdmin):
 @admin.register(Reviews)
 class ReviewsAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "user", 
-        "rating", 
+        "id",
+        "user",
+        "rating",
         "review",
         "status",
         "rejection_time",
@@ -185,7 +185,7 @@ class ReviewsAdmin(ModelAdmin):
 
     list_filter = [
         "user",
-        "rating", 
+        "rating",
         "status",
         "creation_time"
     ]
@@ -199,9 +199,9 @@ class ReviewsAdmin(ModelAdmin):
 @admin.register(ReviewReport)
 class ReviewReportAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "review", 
-        "user", 
+        "id",
+        "review",
+        "user",
         "reason",
         "created_at"
     ]
@@ -220,9 +220,9 @@ class ReviewReportAdmin(ModelAdmin):
 @admin.register(Articles)
 class ArticlesAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "user", 
-        "title", 
+        "id",
+        "user",
+        "title",
         "description",
         "image_name",
         "html_filename",
@@ -272,9 +272,9 @@ class ArticlesAdmin(ModelAdmin):
 @admin.register(ArticleRating)
 class ArticleRatingAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "article", 
-        "user", 
+        "id",
+        "article",
+        "user",
         "rating",
         "created_at"
     ]
@@ -286,7 +286,7 @@ class ArticleRatingAdmin(ModelAdmin):
     ]
 
     search_fields = [
-        "article"
+        "article__title"
     ]
 
     list_editable = []
@@ -294,9 +294,9 @@ class ArticleRatingAdmin(ModelAdmin):
 @admin.register(ArticleForum)
 class ArticleForumAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "article", 
-        "user", 
+        "id",
+        "article",
+        "user",
         "comment",
         "likes",
         "creation_time",
@@ -316,7 +316,7 @@ class ArticleForumAdmin(ModelAdmin):
     ]
 
     search_fields = [
-        "article"
+        "article__title"
     ]
 
     list_editable = [
@@ -326,16 +326,16 @@ class ArticleForumAdmin(ModelAdmin):
 @admin.register(ArticleForumReport)
 class ArticleForumReportAdmin(ModelAdmin):
     list_display = [
-        "id", 
-        "articleforum", 
-        "user", 
+        "id",
+        "articleforum",
+        "user",
         "reason",
         "created_at"
     ]
 
     list_filter = [
-        "articleforum", 
-        "user", 
+        "articleforum",
+        "user",
         "reason",
         "created_at"
     ]
@@ -350,9 +350,9 @@ class ArticleForumReportAdmin(ModelAdmin):
 class TrainingPlanAdmin(ModelAdmin):
     list_display = [
         "id",
-        "user", 
-        "training_plan_key", 
-        "day", 
+        "user",
+        "training_plan_key",
+        "day",
         "type",
         "exercise",
         "periods",
@@ -361,9 +361,9 @@ class TrainingPlanAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "user", 
-        "training_plan_key", 
-        "day", 
+        "user",
+        "training_plan_key",
+        "day",
         "exercise",
         "order"
     ]
@@ -378,7 +378,7 @@ class TrainingPlanAdmin(ModelAdmin):
 class OfficialTrainingPlanAdmin(ModelAdmin):
     list_display = [
         "id",
-        "training_plan_key", 
+        "training_plan_key",
         "type",
         "exercise",
         "periods",
@@ -387,7 +387,7 @@ class OfficialTrainingPlanAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "training_plan_key", 
+        "training_plan_key",
         "exercise",
         "order"
     ]
@@ -397,7 +397,7 @@ class OfficialTrainingPlanAdmin(ModelAdmin):
     ]
 
     list_editable = [
-        "training_plan_key", 
+        "training_plan_key",
         "type",
         "exercise",
         "periods",
@@ -409,16 +409,16 @@ class OfficialTrainingPlanAdmin(ModelAdmin):
 class ExercisesAdmin(ModelAdmin):
     list_display = [
         "id",
-        "exercise", 
-        "unit", 
-        "categories", 
+        "exercise",
+        "unit",
+        "categories",
         "requires_weight",
         "image_filename"
     ]
 
     list_filter = [
-        "exercise", 
-        "unit", 
+        "exercise",
+        "unit",
         "requires_weight"
     ]
 
@@ -427,9 +427,9 @@ class ExercisesAdmin(ModelAdmin):
     ]
 
     list_editable = [
-        "exercise", 
-        "unit", 
-        "categories", 
+        "exercise",
+        "unit",
+        "categories",
         "requires_weight",
         "image_filename"
     ]
@@ -438,25 +438,25 @@ class ExercisesAdmin(ModelAdmin):
 class OfficialTasksAdmin(ModelAdmin):
     list_display = [
         "id",
-        "title", 
-        "data", 
+        "title",
+        "data",
         "xp"
     ]
 
     list_filter = [
-        "title", 
+        "title",
         "data",
         "xp"
     ]
 
     search_fields = [
-        "title", 
+        "title",
         "data"
     ]
 
     list_editable = [
-        "title", 
-        "data", 
+        "title",
+        "data",
         "xp"
     ]
 
@@ -464,15 +464,15 @@ class OfficialTasksAdmin(ModelAdmin):
 class CustomTasksAdmin(ModelAdmin):
     list_display = [
         "id",
-        "user", 
-        "title", 
+        "user",
+        "title",
         "is_completed",
         "order",
         "created_at"
     ]
 
     list_filter = [
-        "title", 
+        "title",
         "is_completed",
         "created_at"
     ]
@@ -487,8 +487,8 @@ class CustomTasksAdmin(ModelAdmin):
 class TransactionsAdmin(ModelAdmin):
     list_display = [
         "id",
-        "user", 
-        "stripe_intent_id", 
+        "user",
+        "stripe_intent_id",
         "cardholder_name",
         "amount",
         "status",
@@ -497,7 +497,7 @@ class TransactionsAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "user", 
+        "user",
         "amount",
         "status",
         "created_at",
@@ -515,8 +515,8 @@ class TransactionsAdmin(ModelAdmin):
 class SubscriptionAdmin(ModelAdmin):
     list_display = [
         "id",
-        "user", 
-        "stripe_subscription_id", 
+        "user",
+        "stripe_subscription_id",
         "plan",
         "is_active",
         "is_cancelled",
@@ -525,7 +525,7 @@ class SubscriptionAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "user", 
+        "user",
         "plan",
         "is_active",
         "is_cancelled",
@@ -543,8 +543,8 @@ class SubscriptionAdmin(ModelAdmin):
 class PostAdmin(ModelAdmin):
     list_display = [
         "id",
-        "user", 
-        "description", 
+        "user",
+        "description",
         "added_hashtags",
         "location",
         "coordinates",
@@ -558,7 +558,7 @@ class PostAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "user", 
+        "user",
         "location",
         "public_visibility",
         "allow_comments",
@@ -581,8 +581,8 @@ class PostAdmin(ModelAdmin):
 class PostReportAdmin(ModelAdmin):
     list_display = [
         "id",
-        "post", 
-        "user", 
+        "post",
+        "user",
         "reason",
         "created_at"
     ]
@@ -602,8 +602,8 @@ class PostReportAdmin(ModelAdmin):
 class PostMediaAdmin(ModelAdmin):
     list_display = [
         "id",
-        "post", 
-        "file", 
+        "post",
+        "file",
         "thumbnail",
         "is_video",
         "is_muted",
@@ -627,7 +627,7 @@ class PostMediaAdmin(ModelAdmin):
     ]
 
     search_fields = [
-        "post"
+        "post__public_id"
     ]
 
     list_editable = []
@@ -636,19 +636,19 @@ class PostMediaAdmin(ModelAdmin):
 class SeenPostAdmin(ModelAdmin):
     list_display = [
         "id",
-        "user", 
-        "post", 
+        "user",
+        "post",
         "viewed_at"
     ]
 
     list_filter = [
-        "user", 
-        "post", 
+        "user",
+        "post",
         "viewed_at"
     ]
 
     search_fields = [
-        "post"
+        "post__public_id"
     ]
 
     list_editable = []
@@ -657,18 +657,18 @@ class SeenPostAdmin(ModelAdmin):
 class VideoViewAdmin(ModelAdmin):
     list_display = [
         "id",
-        "post_media", 
-        "user", 
+        "post_media",
+        "user",
         "created_at"
     ]
 
     list_filter = [
-        "user", 
+        "user",
         "created_at"
     ]
 
     search_fields = [
-        "post_media"
+        "post_media__post__public_id"
     ]
 
     list_editable = []
@@ -677,8 +677,8 @@ class VideoViewAdmin(ModelAdmin):
 class PostForumAdmin(ModelAdmin):
     list_display = [
         "id",
-        "post", 
-        "user", 
+        "post",
+        "user",
         "comment",
         "likes",
         "creation_time",
@@ -689,8 +689,8 @@ class PostForumAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "post", 
-        "user", 
+        "post",
+        "user",
         "likes",
         "creation_time",
         "status",
@@ -709,15 +709,15 @@ class PostForumAdmin(ModelAdmin):
 class PostForumReportAdmin(ModelAdmin):
     list_display = [
         "id",
-        "postforum", 
-        "user", 
+        "postforum",
+        "user",
         "reason",
         "created_at"
     ]
 
     list_filter = [
-        "postforum", 
-        "user", 
+        "postforum",
+        "user",
         "reason",
         "created_at"
     ]
@@ -732,12 +732,12 @@ class PostForumReportAdmin(ModelAdmin):
 class BioLinksAdmin(ModelAdmin):
     list_display = [
         "id",
-        "user", 
+        "user",
         "url"
     ]
 
     list_filter = [
-        "user", 
+        "user",
         "url"
     ]
 
@@ -751,7 +751,7 @@ class BioLinksAdmin(ModelAdmin):
 class ChatAdmin(ModelAdmin):
     list_display = [
         "id",
-        "sender", 
+        "sender",
         "receiver",
         "content",
         "created_at",
@@ -760,7 +760,7 @@ class ChatAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "sender", 
+        "sender",
         "receiver",
         "created_at",
         "is_read",
@@ -777,14 +777,14 @@ class ChatAdmin(ModelAdmin):
 class MessageReactionAdmin(ModelAdmin):
     list_display = [
         "id",
-        "chat", 
+        "chat",
         "user",
         "emoji",
         "created_at"
     ]
 
     list_filter = [
-        "chat", 
+        "chat",
         "user",
         "created_at"
     ]
@@ -799,8 +799,8 @@ class MessageReactionAdmin(ModelAdmin):
 class ContactMessageAdmin(ModelAdmin):
     list_display = [
         "id",
-        "first_name", 
-        "last_name", 
+        "first_name",
+        "last_name",
         "email_address",
         "subject",
         "message",
@@ -809,7 +809,7 @@ class ContactMessageAdmin(ModelAdmin):
     ]
 
     list_filter = [
-        "email_address", 
+        "email_address",
         "subject",
         "creation_time"
     ]

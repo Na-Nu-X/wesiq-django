@@ -47,6 +47,12 @@ document.addEventListener("DOMContentLoaded", async function():Promise<void> {
 
                 // Gets The Users After 1 Second Of Delay
                 search_users_timeout = window.setTimeout(function():void {
+                    // The Search Bar Could Be Cleared During The Delay
+                    if(search_bar.value.trim() === "") {
+                        users_loading.classList.add("hidden") // Hides The Loader
+                        return
+                    }
+
                     getSearchedUsers(search_bar.value, all_users_container, users_loading) // Gets The Searched Users
                 }, 1000)
             }

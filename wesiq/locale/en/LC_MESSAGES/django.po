@@ -5824,6 +5824,14 @@ msgstr "Write..."
 msgid "Všetky práva vyhradené."
 msgstr "All rights reserved."
 
+#: app/middleware.py app/views.py
+msgid "Niečo sa pokazilo"
+msgstr "Something went wrong"
+
+#: app/middleware.py app/views.py
+msgid "Platnosť stránky vypršala. Obnovte stránku a skúste to znova."
+msgstr "This page has expired. Reload the page and try again."
+
 #~ msgid "PRÍSPEVKY"
 #~ msgstr "POSTS"
 

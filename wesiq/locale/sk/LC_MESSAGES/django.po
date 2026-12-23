@@ -6618,6 +6618,14 @@ msgstr "Napísať..."
 msgid "Všetky práva vyhradené."
 msgstr "Všetky práva vyhradené."
 
+#: app/middleware.py app/views.py
+msgid "Niečo sa pokazilo"
+msgstr "Niečo sa pokazilo"
+
+#: app/middleware.py app/views.py
+msgid "Platnosť stránky vypršala. Obnovte stránku a skúste to znova."
+msgstr "Platnosť stránky vypršala. Obnovte stránku a skúste to znova."
+
 #~ msgid "PRÍSPEVKY"
 #~ msgstr "PRÍSPEVKY"
 

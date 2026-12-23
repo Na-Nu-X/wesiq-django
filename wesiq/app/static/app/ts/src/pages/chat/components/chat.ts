@@ -2,7 +2,7 @@ import { displayMessage } from "../../../utils/displayMessage.js"
 import { focusAtEnd, getCursorPosition } from "../../community/functions/customTextarea.js"
 
 interface ChatMessage {
-    action:"new"|"edit"|"delete"|"add_reaction"|"remove_reaction",
+    action:"new"|"edit"|"delete"|"add_reaction"|"remove_reaction"|"error",
     chat_id?:number,
     message?:string,
     formatted_time?:string,
@@ -215,6 +215,11 @@ document.addEventListener("DOMContentLoaded", function():void {
 
                 if(reaction_to_remove) reaction_to_remove.remove() // Removes The Reaction From The DOM
             }
+        }
+
+        // Rejected Action (E.g. Editing A Message Older Than 15 Minutes Or Deleting Someone Else's Message)
+        else if(data.action === "error") {
+            displayMessage(gettext("Niečo sa pokazilo"), "error") // Displays The Error Message
         }
     }
 
